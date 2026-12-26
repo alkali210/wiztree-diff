@@ -1,70 +1,297 @@
-use gpui::{prelude::*, *};
 #[cfg(test)]
 mod desktop_test;
+mod format;
+mod import;
+mod style;
+
+use self::{format::*, style::*};
+use gpui::{prelude::*, *};
 use std::{path::PathBuf, sync::Arc};
+use wiztree_diff_lib::{runtime::AppState, types::*};
+
+const DEFER_ROWS: u64 = 1_000_000;
 pub struct Workspace {
+    service: AppState,
+    focus: FocusHandle,
     paths: [Option<PathBuf>; 2],
-    image: Arc<RenderImage>,
+    picking: bool,
+    job: Option<String>,
+    cancelling: bool,
+    notice: Option<String>,
+    summary: Option<ComparisonSummary>,
+    confirmed: bool,
+    metric: Metric,
+    mode: ChartMode,
+    show_tree: bool,
+    show_map: bool,
+    show_side: bool,
+    roots: Option<(SnapshotSide, RootPage, Vec<Option<String>>)>,
 }
 impl Workspace {
-    pub fn new(_: &mut Window, _: &mut Context<Self>) -> Self {
-        let pixels = image::RgbaImage::from_pixel(2400, 1600, image::Rgba([40, 34, 30, 255]));
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         Self {
+            service: AppState::new(),
+            focus,
             paths: Default::default(),
-            image: Arc::new(RenderImage::new([image::Frame::new(pixels)])),
+            picking: false,
+            job: None,
+            cancelling: false,
+            notice: None,
+            summary: None,
+            confirmed: false,
+            metric: Metric::Size,
+            mode: ChartMode::Delta,
+            show_tree: false,
+            show_map: true,
+            show_side: true,
+            roots: None,
         }
     }
-    fn choose(&mut self, i: usize, cx: &mut Context<Self>) {
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("选择 CSV".into()),
+    fn publish(&mut self, summary: ComparisonSummary, cx: &mut Context<Self>) {
+        self.show_map = summary.before.rows.saturating_add(summary.after.rows) < DEFER_ROWS;
+        self.show_tree = !self.show_map;
+        self.confirmed = summary.warnings.is_empty();
+        self.roots = None;
+        self.summary = Some(summary);
+        self.refresh(cx);
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        cx.notify()
+    }
+    fn id(&self) -> &str {
+        self.summary.as_ref().map_or("", |s| &s.comparison_id)
+    }
+
+    fn open_roots(
+        &mut self,
+        side: SnapshotSide,
+        history: Vec<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.service.comparison(self.id()).and_then(|c| {
+            wiztree_diff_lib::diff::list_roots(
+                &c,
+                self.id(),
+                side,
+                history.last().and_then(Option::as_deref),
+            )
         });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(files))) = prompt.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.paths[i] = files.into_iter().next();
-                    cx.notify();
-                });
+        match result {
+            Ok(page) => self.roots = Some((side, page, history)),
+            Err(e) => self.notice = Some(message(e)),
+        }
+        cx.notify();
+    }
+    fn root_buttons(&self, s: &ComparisonSummary, cx: &Context<Self>) -> Div {
+        row().gap_2().children(
+            [
+                (SnapshotSide::Before, "之前", &s.before),
+                (SnapshotSide::After, "之后", &s.after),
+            ]
+            .map(|(side, title, src)| {
+                button(
+                    title,
+                    format!("{}导出根  {}  ›", title, count(src.root_count)),
+                )
+                .bg(rgb(PANEL))
+                .on_click(cx.listener(move |this, _, _, cx| this.open_roots(side, vec![None], cx)))
+            }),
+        )
+    }
+    fn root_review(
+        &self,
+        side: SnapshotSide,
+        page: &RootPage,
+        history: &[Option<String>],
+        cx: &Context<Self>,
+    ) -> Div {
+        let prev = history[..history.len() - 1].to_vec();
+        let mut next = history.to_vec();
+        next.push(page.next_cursor.clone());
+        col()
+            .p_5()
+            .gap_3()
+            .flex_1()
+            .min_h_0()
+            .child(
+                row()
+                    .gap_3()
+                    .child(label(
+                        format!(
+                            "{}导出根   ·   {} 项",
+                            if side == SnapshotSide::Before {
+                                "之前"
+                            } else {
+                                "之后"
+                            },
+                            count(page.total_roots)
+                        ),
+                        TEXT,
+                    ))
+                    .child(div().flex_1())
+                    .when(!prev.is_empty(), |d| {
+                        d.child(button("prev", "上一页").on_click(cx.listener(
+                            move |this, _, _, cx| this.open_roots(side, prev.clone(), cx),
+                        )))
+                    })
+                    .child(number(format!("{}", history.len()), GOLD))
+                    .when(page.next_cursor.is_some(), |d| {
+                        d.child(button("next", "下一页").on_click(cx.listener(
+                            move |this, _, _, cx| this.open_roots(side, next.clone(), cx),
+                        )))
+                    })
+                    .child(
+                        button("close-roots", "返回")
+                            .bg(rgb(HOVER))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.roots = None;
+                                cx.notify()
+                            })),
+                    ),
+            )
+            .child(
+                col()
+                    .id(("roots", history.len()))
+                    .overflow_y_scroll()
+                    .flex_1()
+                    .children(page.rows.iter().enumerate().map(|(i, r)| {
+                        row()
+                            .id(("root", i))
+                            .px_3()
+                            .h(px(32.))
+                            .flex_none()
+                            .gap_4()
+                            .bg(rgb(PANEL))
+                            .tooltip(tip(r.path.clone()))
+                            .child(label(r.path.clone(), TEXT).truncate().flex_1())
+                            .child(number(
+                                amount(metric_value(self.metric, &r.size, &r.allocated)),
+                                SUB,
+                            ))
+                    })),
+            )
+    }
+    fn scope_warning(&self, s: &ComparisonSummary, cx: &Context<Self>) -> Div {
+        col().flex_1().items_center().justify_center().child(
+            col()
+                .w(px(700.))
+                .gap_4()
+                .child(
+                    label("请核对导出范围", GOLD)
+                        .text_size(px(22.))
+                        .line_height(px(32.)),
+                )
+                .children(s.warnings.iter().map(|v| label(v.clone(), TEXT)))
+                .child(label(
+                    "范围不一致或记录不完整时，新增和删除可能只反映导出范围的变化。",
+                    SUB,
+                ))
+                .child(self.root_buttons(s, cx))
+                .child(
+                    row().child(primary("confirm", "我理解范围限制，继续查看").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.confirmed = true;
+                            this.refresh(cx)
+                        }),
+                    )),
+                ),
+        )
+    }
+    fn work(&self, s: &ComparisonSummary, cx: &Context<Self>) -> Div {
+        col()
+            .flex_1()
+            .p_5()
+            .gap_3()
+            .child(self.root_buttons(s, cx))
+            .child(label(
+                format!(
+                    "{} → {}",
+                    bytes(total(self.metric, &s.before)),
+                    bytes(total(self.metric, &s.after))
+                ),
+                TEXT,
+            ))
+    }
+    fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        match e.keystroke.key.as_str() {
+            "tab" => {
+                if e.keystroke.modifiers.shift {
+                    w.focus_prev(cx)
+                } else {
+                    w.focus_next(cx)
+                }
             }
-        })
-        .detach()
+            "escape" => {
+                self.roots = None;
+                self.notice = None;
+                cx.notify()
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 }
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut root = col()
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x191b25))
-            .text_color(rgb(0xe4e6f1))
+            .overflow_hidden()
+            .bg(rgb(BASE))
+            .text_color(rgb(TEXT))
             .font_family("Microsoft YaHei UI")
-            .child("选择两份 WizTree CSV 开始比较")
-            .children((0..2).map(|i| {
-                div()
-                    .id(i)
-                    .p_4()
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(titlebar(w));
+        if self.summary.is_some() {
+            root = root.child(self.inputs(true, cx))
+        }
+        if let Some(p) = self.progress() {
+            root = root.child(p)
+        }
+        if let Some(n) = &self.notice {
+            root = root.child(
+                row()
+                    .flex_none()
+                    .bg(rgb(0x3d2c33))
+                    .px_4()
+                    .gap_2()
+                    .child(label(n.clone(), LOSS).flex_1().line_clamp(3))
                     .child(
-                        self.paths[i]
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| ["之前 CSV", "之后 CSV"][i].into()),
+                        button("dismiss", "关闭").on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify()
+                        })),
+                    ),
+            );
+        }
+        if let Some(s) = &self.summary {
+            if let Some(warn) = &s.order_warning {
+                root = root.child(
+                    label(
+                        format!(
+                            "之前快照（{}）晚于之后快照（{}），请核对顺序。结果仍按所选顺序显示。",
+                            warn.before_time, warn.after_time
+                        ),
+                        GOLD,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose(i, cx)))
-                    .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(0x434059)))
-                    .on_drop(cx.listener(move |this, files: &ExternalPaths, _, cx| {
-                        this.paths[i] = files.0.first().cloned();
-                        cx.notify()
-                    }))
-            }))
-            .child(img(self.image.clone()).w_full().h(px(380.)))
-            .child(
-                div()
-                    .id("close")
-                    .on_click(|_, w, _| w.remove_window())
-                    .child("关闭"),
-            )
+                    .px_4()
+                    .py_1()
+                    .bg(rgb(0x383029)),
+                )
+            }
+            root.child(if let Some((side, page, history)) = &self.roots {
+                self.root_review(*side, page, history, cx)
+            } else if !self.confirmed {
+                self.scope_warning(s, cx)
+            } else {
+                self.work(s, cx)
+            })
+        } else {
+            root.child(self.empty(cx))
+        }
     }
 }
