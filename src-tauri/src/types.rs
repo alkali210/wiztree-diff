@@ -284,15 +284,11 @@ pub struct TreemapLabel {
     pub width: f64,
     pub height: f64,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub struct FullTreemapData {
     pub layout_id: String,
     pub comparison_id: String,
-    #[serde(skip)]
     pub rgba: Vec<u8>,
-    #[cfg(feature = "legacy")]
-    pub image_data_url: String,
     pub atlas_width: u32,
     pub atlas_height: u32,
     pub file_count: u64,

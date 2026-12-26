@@ -40,13 +40,6 @@ pub fn count(n: u64) -> String {
     }
     r
 }
-pub fn color(n: i128) -> u32 {
-    match n.cmp(&0) {
-        std::cmp::Ordering::Greater => GAIN,
-        std::cmp::Ordering::Less => LOSS,
-        _ => SUB,
-    }
-}
 pub fn metric_value<'a>(m: Metric, size: &'a str, allocated: &'a str) -> &'a str {
     match m {
         Metric::Size => size,

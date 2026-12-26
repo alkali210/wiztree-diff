@@ -1,12 +1,7 @@
 //! Windows Shell file-type icon lookup using `SHGFI_USEFILEATTRIBUTES` (never touches CSV paths on disk).
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::Mutex,
-};
 
 pub const DIR_ICON_KEY: &str = "__dir__";
-const MAX_CACHED_ICONS: usize = 512;
-const MAX_KEYS_PER_REQUEST: usize = 256;
+pub const MAX_KEYS_PER_REQUEST: usize = 256;
 const MAX_EXTENSION_LEN: usize = 64;
 
 /// Normalize a requested icon key into `"__dir__"`, `""` (generic file), or lowercase `".ext"`.
@@ -30,106 +25,11 @@ pub fn normalize_key(raw: &str) -> String {
         out[1..].make_ascii_lowercase();
     } else {
         out.push_str(&suffix.to_lowercase());
+        if out.len() > MAX_EXTENSION_LEN + 1 {
+            return String::new();
+        }
     }
     out
-}
-
-#[derive(Default)]
-struct CacheInner {
-    entries: HashMap<String, Option<String>>,
-    order: VecDeque<String>,
-}
-
-/// Process-local, memory-bounded FIFO cache of encoded system file-type icons.
-#[derive(Default)]
-pub struct IconCache {
-    inner: Mutex<CacheInner>,
-}
-
-impl IconCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Look up already-cached entries; returns `(resolved_map, uncached_normalized_keys)`.
-    pub fn split_cached(&self, keys: &[String]) -> (HashMap<String, String>, Vec<String>) {
-        let mut resolved = HashMap::new();
-        let mut missing = Vec::new();
-        let Ok(cache) = self.inner.lock() else {
-            return (resolved, missing);
-        };
-        let mut seen_missing = HashMap::<String, ()>::new();
-        for raw in keys.iter().take(MAX_KEYS_PER_REQUEST) {
-            let norm = normalize_key(raw);
-            if let Some(entry) = cache.entries.get(&norm) {
-                if let Some(data_url) = entry {
-                    resolved.insert(raw.clone(), data_url.clone());
-                }
-            } else if seen_missing.insert(norm.clone(), ()).is_none() {
-                missing.push(norm);
-            }
-        }
-        (resolved, missing)
-    }
-
-    /// Resolve any uncached keys using Windows Shell file-type associations and store them in the bounded cache.
-    pub fn resolve_missing(
-        &self,
-        keys: &[String],
-        missing: Vec<String>,
-        mut resolved: HashMap<String, String>,
-    ) -> HashMap<String, String> {
-        let fetched = fetch_system_icons(&missing);
-        if let Ok(mut cache) = self.inner.lock() {
-            for (norm, icon) in fetched {
-                if !cache.entries.contains_key(&norm) {
-                    while cache.entries.len() >= MAX_CACHED_ICONS {
-                        if let Some(evicted) = cache.order.pop_front() {
-                            cache.entries.remove(&evicted);
-                        } else {
-                            break;
-                        }
-                    }
-                    cache.order.push_back(norm.clone());
-                }
-                cache.entries.insert(norm, icon.and_then(encode_rgba_png));
-            }
-            for raw in keys.iter().take(MAX_KEYS_PER_REQUEST) {
-                if !resolved.contains_key(raw) {
-                    let norm = normalize_key(raw);
-                    if let Some(Some(data_url)) = cache.entries.get(&norm) {
-                        resolved.insert(raw.clone(), data_url.clone());
-                    }
-                }
-            }
-        }
-        resolved
-    }
-}
-
-fn encode_rgba_png(data: IconImage) -> Option<String> {
-    use base64::Engine;
-    let IconImage {
-        width,
-        height,
-        mut bgra,
-    } = data;
-    for pixel in bgra.chunks_exact_mut(4) {
-        pixel.swap(0, 2)
-    }
-    let mut png_bytes = Vec::with_capacity(2048);
-    {
-        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().ok()?;
-        writer.write_image_data(&bgra).ok()?;
-    }
-    let mut url = String::with_capacity(22 + png_bytes.len().div_ceil(3) * 4);
-    url.push_str("data:image/png;base64,");
-    base64::engine::general_purpose::STANDARD.encode_string(&png_bytes, &mut url);
-    Some(url)
 }
 
 pub struct IconImage {
@@ -150,7 +50,7 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<IconIma
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::{
-        Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
+        Foundation::{S_FALSE, S_OK},
         Graphics::Gdi::{
             CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
             BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
@@ -274,7 +174,7 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<IconIma
             if lines == 0 {
                 return None;
             }
-            let has_alpha = pixels.chunks_exact(4).any(|p| p[3] != 0);
+            let has_alpha = pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
             if !has_alpha && !info.hbmMask.is_null() {
                 // Legacy icon without embedded alpha channel: derive transparency from AND mask.
                 let mut mask = vec![0u8; byte_len];
@@ -293,7 +193,12 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<IconIma
                 if mask_lines == 0 {
                     return None;
                 }
-                for (p, m) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                for (p, m) in pixels
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(mask.as_chunks::<4>().0)
+                {
                     if m[0] == 0 {
                         p[3] = 255;
                     } else {
@@ -301,7 +206,7 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<IconIma
                     }
                 }
             } else if !has_alpha {
-                for p in pixels.chunks_exact_mut(4) {
+                for p in pixels.as_chunks_mut::<4>().0 {
                     p[3] = 255;
                 }
             }
@@ -325,9 +230,11 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<IconIma
             }
             let (and_half, xor_half) = mask.split_at(byte_len);
             for ((dst, and_px), xor_px) in pixels
-                .chunks_exact_mut(4)
-                .zip(and_half.chunks_exact(4))
-                .zip(xor_half.chunks_exact(4))
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(and_half.as_chunks::<4>().0)
+                .zip(xor_half.as_chunks::<4>().0)
             {
                 if and_px[0] == 0 {
                     let v = xor_px[0];
@@ -347,7 +254,6 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<IconIma
 
     let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
     let _com_guard = ComGuard(hr == S_OK || hr == S_FALSE);
-    let _ = RPC_E_CHANGED_MODE;
 
     let mut results = Vec::with_capacity(normalized_keys.len());
     for key in normalized_keys {
@@ -369,13 +275,13 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<IconIma
                 SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
             )
         };
-        let data_url = if ok != 0 && !shfi.hIcon.is_null() {
+        let icon_image = if ok != 0 && !shfi.hIcon.is_null() {
             let icon = IconGuard(shfi.hIcon);
             read_icon(icon.0)
         } else {
             None
         };
-        results.push((key.clone(), data_url));
+        results.push((key.clone(), icon_image));
     }
     results
 }
@@ -400,38 +306,22 @@ mod tests {
         assert_eq!(normalize_key(".a\\b"), "");
         assert_eq!(normalize_key(".a/b"), "");
         assert_eq!(normalize_key(".tar.gz"), "");
+        // Lowercasing can increase the encoded length. Keys must stay idempotent.
+        assert_eq!(normalize_key(&format!(".{}", "İ".repeat(30))), "");
         assert_eq!(normalize_key(&format!(".{}", "x".repeat(65))), "");
     }
 
     #[cfg(windows)]
     #[test]
-    fn extracts_valid_png_icons_without_touching_disk_and_caches_results() {
-        let cache = IconCache::new();
-        let keys = vec![
-            "__dir__".to_owned(),
-            "".to_owned(),
-            ".exe".to_owned(),
-            ".DLL".to_owned(),
-            ".txt".to_owned(),
-        ];
-        let (resolved, missing) = cache.split_cached(&keys);
-        assert!(resolved.is_empty());
-        assert_eq!(missing.len(), 5);
-
-        let icons = cache.resolve_missing(&keys, missing, resolved);
-        for key in &keys {
-            let url = icons
-                .get(key)
-                .unwrap_or_else(|| panic!("expected system icon for {key:?}"));
-            assert!(url.starts_with("data:image/png;base64,"), "{key:?}");
-            assert!(url.len() > 80, "{key:?} icon too small");
+    fn shell_returns_bgra_pixels_from_file_types() {
+        let keys = ["__dir__", "", ".exe", ".DLL", ".txt"].map(str::to_owned);
+        let icons = load(&keys);
+        assert_eq!(icons.len(), keys.len());
+        for ((key, image), input) in icons.into_iter().zip(keys) {
+            assert_eq!(key, normalize_key(&input));
+            let image = image.unwrap_or_else(|| panic!("expected system icon for {key:?}"));
+            assert_eq!(image.bgra.len(), (image.width * image.height * 4) as usize);
+            assert!(image.bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
         }
-
-        // Second lookup is served entirely from cache (case-normalized too).
-        let keys2 = vec![".dll".to_owned(), "__dir__".to_owned()];
-        let (resolved2, missing2) = cache.split_cached(&keys2);
-        assert!(missing2.is_empty());
-        assert_eq!(resolved2.get(".dll"), icons.get(".DLL"));
-        assert_eq!(resolved2.get("__dir__"), icons.get("__dir__"));
     }
 }

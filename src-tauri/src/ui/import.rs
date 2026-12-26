@@ -64,7 +64,6 @@ impl Workspace {
         self.cancelling = false;
         cx.notify();
         let service = self.service.clone();
-        let task_id = id.clone();
         let progress_id = id.clone();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -85,8 +84,7 @@ impl Workspace {
         })
         .detach();
         let worker = cx.background_executor().spawn(async move {
-            service.run_import(task_id, control, &before, &after, |_| {})?;
-            let status = service.job(&id)?;
+            let status = service.run_import(id.clone(), control, &before, &after)?;
             match status.state.as_str() {
                 "ready" => Ok(Some(service.comparison(&id)?.summary.clone())),
                 "cancelled" => Ok(None),
@@ -123,6 +121,7 @@ impl Workspace {
     }
 
     fn picker(&self, i: usize, compact: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let palette = self.palette;
         let caption = ["之前 CSV", "之后 CSV"][i];
         let path = self.paths[i].as_ref();
         let file = path
@@ -132,17 +131,22 @@ impl Workspace {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| format!("选择或拖入{caption}"));
         let enabled = self.job.is_none();
-        let accent = [BLUE, GAIN][i];
+        let accent = [palette.accent, palette.gain][i];
         let heading = row()
             .gap_2()
             .flex_none()
             .child(div().size(px(7.)).rounded_full().bg(rgb(accent)))
             .child(
-                label(caption, if compact { SUB } else { TEXT }).font_weight(FontWeight::SEMIBOLD),
+                label(caption, if compact { palette.sub } else { palette.text })
+                    .font_weight(FontWeight::SEMIBOLD),
             );
         let name = label(
             file.unwrap_or_else(|| "选择文件或拖入 CSV".into()),
-            if path.is_some() { TEXT } else { MUTED },
+            if path.is_some() {
+                palette.text
+            } else {
+                palette.muted
+            },
         )
         .truncate()
         .min_w_0();
@@ -163,20 +167,21 @@ impl Workspace {
             .flex_1()
             .border_1()
             .rounded(px(5.))
-            .bg(rgb(PANEL))
-            .border_color(rgb(EDGE))
+            .bg(rgb(palette.panel))
+            .border_color(rgb(palette.edge))
             .role(Role::Button)
             .aria_label(tooltip.clone())
-            .tooltip(tip(tooltip))
+            .tooltip(palette.tip(tooltip))
             .when(enabled, |d| {
                 d.focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .hover(move |s| s.border_color(rgb(accent)).bg(rgb(HOVER)))
-                    .focus_visible(|s| s.border_color(rgb(GOLD)))
+                    .hover(move |s| s.border_color(rgb(accent)).bg(rgb(palette.hover)))
+                    .focus_visible(move |s| s.border_color(rgb(palette.accent)))
                     .on_click(cx.listener(move |this, _, w, cx| this.choose(i, w, cx)))
-                    .drag_over::<ExternalPaths>(|s, _, _, _| {
-                        s.bg(rgb(0x4c4237)).border_color(rgb(GOLD))
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                        s.bg(rgb(palette.selected))
+                            .border_color(rgb(palette.accent))
                     })
                     .on_drop(cx.listener(move |this, files: &ExternalPaths, _, cx| {
                         this.accept(i, files.paths(), cx)
@@ -184,6 +189,7 @@ impl Workspace {
             })
     }
     pub(super) fn inputs(&self, compact: bool, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
         let busy = self.job.is_some();
         let enabled = !busy && self.paths.iter().all(Option::is_some);
         let pickers = row()
@@ -191,11 +197,12 @@ impl Workspace {
             .min_w_0()
             .child(self.picker(0, compact, cx))
             .child(
-                button("swap", "⇄")
+                palette
+                    .button("swap", "⇄")
                     .font_family("Segoe UI Symbol")
                     .text_size(px(19.))
                     .aria_label("交换之前和之后")
-                    .tooltip(tip("交换之前和之后"))
+                    .tooltip(palette.tip("交换之前和之后"))
                     .when(!busy, |d| {
                         d.on_click(cx.listener(|this, _, _, cx| {
                             this.paths.swap(0, 1);
@@ -207,19 +214,21 @@ impl Workspace {
             )
             .child(self.picker(1, compact, cx));
         let action = if busy {
-            button(
-                "cancel",
-                if self.cancelling {
-                    "正在取消…"
-                } else {
-                    "取消任务"
-                },
-            )
-            .bg(rgb(HOVER))
-            .text_color(rgb(LOSS))
-            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+            palette
+                .button(
+                    "cancel",
+                    if self.cancelling {
+                        "正在取消…"
+                    } else {
+                        "取消任务"
+                    },
+                )
+                .bg(rgb(palette.hover))
+                .text_color(rgb(palette.loss))
+                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
         } else {
-            primary("start", "开始比较")
+            palette
+                .primary("start", "开始比较")
                 .when(enabled, |d| {
                     d.on_click(cx.listener(|this, _, _, cx| this.start(cx)))
                 })
@@ -236,7 +245,7 @@ impl Workspace {
                 .py_2()
                 .flex_none()
                 .border_b_1()
-                .border_color(rgb(EDGE))
+                .border_color(rgb(palette.edge))
                 .child(pickers.flex_1())
                 .child(action)
         } else {
@@ -245,13 +254,14 @@ impl Workspace {
                     .justify_between()
                     .child(label(
                         "支持 UTF-8 树形导出，需包含完整路径和原始字节。",
-                        MUTED,
+                        palette.muted,
                     ))
                     .child(action),
             )
         }
     }
     pub(super) fn progress(&self) -> Option<Div> {
+        let palette = self.palette;
         let j = self.service.job(self.job.as_deref()?).ok()?;
         let title = match j.phase.as_str() {
             "before" => "读取之前 CSV",
@@ -272,30 +282,33 @@ impl Workspace {
                 .gap_1()
                 .px_4()
                 .py_2()
-                .bg(rgb(PANEL))
+                .bg(rgb(palette.panel))
                 .child(
                     row()
                         .gap_4()
-                        .child(label(title, GOLD))
-                        .child(label(format!("{} 条记录", count(j.rows)), SUB))
+                        .child(label(title, palette.accent))
+                        .child(label(format!("{} 条记录", count(j.rows)), palette.sub))
                         .when(known, |r| {
                             r.child(number(
                                 format!("{} / {}    {pct}%", bytes(read), bytes(total)),
-                                SUB,
+                                palette.sub,
                             ))
                         }),
                 )
                 .when(known, |d| {
                     d.child(
-                        div()
-                            .h(px(3.))
-                            .bg(rgb(EDGE))
-                            .child(div().bg(rgb(GOLD)).h_full().w(relative(pct as f32 / 100.))),
+                        div().h(px(3.)).bg(rgb(palette.edge)).child(
+                            div()
+                                .bg(rgb(palette.accent))
+                                .h_full()
+                                .w(relative(pct as f32 / 100.)),
+                        ),
                     )
                 }),
         )
     }
     pub(super) fn empty(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
         col().flex_1().items_center().justify_center().child(
             col()
                 .w(px(720.))
@@ -305,19 +318,22 @@ impl Workspace {
                         col()
                             .gap_1()
                             .child(
-                                label("比较磁盘快照", TEXT)
+                                label("比较磁盘快照", palette.text)
                                     .text_size(px(25.))
                                     .line_height(px(34.))
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(label(
                                 "选择两次 WizTree 导出，查看哪些文件占用了更多空间。",
-                                SUB,
+                                palette.sub,
                             )),
                     ),
                 )
                 .child(self.inputs(false, cx))
-                .child(label("仅在本机读取所选 CSV，退出后清空工作区。", MUTED).text_size(px(12.))),
+                .child(
+                    label("仅在本机读取所选 CSV，退出后清空工作区。", palette.muted)
+                        .text_size(px(12.)),
+                ),
         )
     }
 }

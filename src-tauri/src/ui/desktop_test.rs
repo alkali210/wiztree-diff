@@ -1,5 +1,5 @@
 //! Opt-in checks using a real platform window. Events are dispatched only to our test instance.
-use super::Workspace;
+use super::{Theme, Workspace};
 use gpui::{
     point, prelude::*, px, AnyWindowHandle, AsyncApp, ExternalPaths, FileDropEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, WindowHandle,
@@ -84,8 +84,25 @@ impl Desktop {
         for _ in 0..200 {
             pause(cx, 25).await;
             if cx.update(|cx| ready(self.0.read(cx).unwrap())) {
-                pause(cx, 50).await;
-                return;
+                // State may already be ready while the window is still presenting
+                // the loading frame. Wait for a draw before sending the next click.
+                let drawn = Arc::new(AtomicBool::new(false));
+                let complete = drawn.clone();
+                self.0
+                    .update(cx, |_, w, _| {
+                        w.on_next_frame(move |w, _| {
+                            w.refresh();
+                            w.on_next_frame(move |_, _| complete.store(true, Ordering::Release));
+                        });
+                    })
+                    .unwrap();
+                for _ in 0..200 {
+                    pause(cx, 10).await;
+                    if drawn.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+                panic!("window did not draw {what}");
             }
         }
         let why = cx.update(|cx| self.0.read(cx).unwrap().notice.clone());
@@ -141,6 +158,16 @@ impl Desktop {
             s.metric == super::Metric::Allocated
                 && s.mode == super::ChartMode::Before
                 && s.chart.idle()
+        })
+        .await;
+        self.click(cx, width - 110., 113.);
+        self.wait_for(cx, "hiding tree preserves deferred map", |s| {
+            !s.show_tree && !s.show_map && s.chart.idle()
+        })
+        .await;
+        self.click(cx, width - 110., 113.);
+        self.wait_for(cx, "restore tree without map", |s| {
+            s.show_tree && !s.show_map && s.chart.idle()
         })
         .await;
         self.click(cx, width - 384., 157.);
@@ -320,6 +347,7 @@ impl Desktop {
                     .is_some_and(|id| s.tree.index(id).is_some())
         })
         .await;
+        self.themes(cx, width).await;
         self.shot(cx, "parallel");
         let layout = self
             .0
@@ -333,6 +361,51 @@ impl Desktop {
         self.0
             .update(cx, |s, _, _| {
                 assert_eq!(s.chart.visible().unwrap().data.layout_id, layout)
+            })
+            .unwrap();
+    }
+
+    async fn themes(&self, cx: &mut AsyncApp, width: f32) {
+        use gpui::WindowAppearance::{Dark, Light};
+        let (layout, selected) = self
+            .0
+            .update(cx, |s, _, _| {
+                assert_eq!(s.theme, Theme::Light);
+                (
+                    s.chart.visible().unwrap().data.layout_id.clone(),
+                    s.selected.clone().unwrap(),
+                )
+            })
+            .unwrap();
+        // Theme buttons are anchored to the right of the draggable caption.
+        self.click(cx, width - 248., 19.);
+        self.wait_for(cx, "dark theme", |s| s.theme == Theme::Dark)
+            .await;
+        self.shot(cx, "dark");
+        self.click(cx, width - 189., 19.);
+        self.wait_for(cx, "system theme", |s| s.theme == Theme::System)
+            .await;
+        self.shot(cx, "system");
+        self.0
+            .update(cx, |s, w, cx| {
+                assert_eq!(
+                    s.palette.surface,
+                    Theme::System.palette(w.appearance()).surface
+                );
+                for appearance in [Light, Dark] {
+                    s.update_theme(Theme::System, appearance, cx);
+                    assert_eq!(s.palette.surface, Theme::System.palette(appearance).surface);
+                }
+            })
+            .unwrap();
+        self.click(cx, width - 296., 19.);
+        self.wait_for(cx, "light theme", |s| s.theme == Theme::Light)
+            .await;
+        self.0
+            .update(cx, |s, _, _| {
+                assert_eq!(s.chart.visible().unwrap().data.layout_id, layout);
+                assert_eq!(s.selected.as_ref(), Some(&selected));
+                assert!(s.tree.index(&selected).is_some());
             })
             .unwrap();
     }
@@ -464,7 +537,14 @@ impl Desktop {
                 assert_eq!(s.chart.visible().unwrap().data.layout_id, layout);
             })
             .unwrap();
-        pause(cx, 350).await;
+        self.click(cx, x * 2. - 110., 113.);
+        self.wait_for(cx, "tree reveal", |s| {
+            s.show_tree
+                && s.selected
+                    .as_ref()
+                    .is_some_and(|id| s.tree.index(id).is_some())
+        })
+        .await;
         self.shot(cx, "tree");
         self.0
             .update(cx, |s, _, cx| {

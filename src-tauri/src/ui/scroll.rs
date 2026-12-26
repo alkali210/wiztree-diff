@@ -34,6 +34,7 @@ impl Workspace {
         id: &'static str,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let palette = self.palette;
         let data = Rc::new(Cell::new(None::<Drag>));
         let state = data.clone();
         let track = canvas(
@@ -59,7 +60,7 @@ impl Workspace {
                 } else {
                     Bounds::new(point(bounds.left() + px(1.), origin), size(px(5.), thumb))
                 };
-                w.paint_quad(fill(rect, rgb(0x566076)).corner_radii(px(3.)));
+                w.paint_quad(fill(rect, rgb(palette.thumb)).corner_radii(px(3.)));
                 state.set(Some(Drag {
                     handle,
                     horizontal,
@@ -82,7 +83,7 @@ impl Workspace {
                     d.w(px(8.)).h_full()
                 }
             })
-            .hover(|s| s.bg(rgb(HOVER)))
+            .hover(move |s| s.bg(rgb(palette.hover)))
             .child(track)
             .on_mouse_down(
                 MouseButton::Left,

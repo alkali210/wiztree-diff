@@ -95,10 +95,11 @@ impl Workspace {
         cx.stop_propagation()
     }
     fn heading(&self, name_width: f32, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
         row()
             .h(px(31.))
             .flex_none()
-            .bg(rgb(PANEL))
+            .bg(rgb(palette.panel))
             .children(COLS.map(|(by, width)| {
                 let width = if by == ChildSortBy::Name {
                     name_width
@@ -114,17 +115,19 @@ impl Workspace {
                         "  ↓"
                     })
                 }
-                button(("sort", by as usize), title)
+                palette
+                    .button(("sort", by as usize), title)
                     .w(px(width))
                     .px_2()
                     .rounded_none()
                     .text_size(px(12.))
-                    .when(active, |b| b.text_color(rgb(GOLD)))
+                    .when(active, |b| b.text_color(rgb(palette.accent)))
                     .when(by == ChildSortBy::Name, |b| b.justify_start())
                     .on_click(cx.listener(move |this, _, _, cx| this.sort(by, cx)))
             }))
     }
     fn tree_line(&self, i: usize, name_width: f32, cx: &Context<Self>) -> Stateful<Div> {
+        let palette = self.palette;
         let base = row()
             .id(("line", i))
             .h(px(28.))
@@ -146,11 +149,15 @@ impl Workspace {
                 let first = *first;
                 return base
                     .pl_4()
-                    .text_color(rgb(if *enabled { BLUE } else { MUTED }))
+                    .text_color(rgb(if *enabled {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    }))
                     .child(text.clone())
                     .when(*enabled, |d| {
                         d.cursor_pointer()
-                            .hover(|s| s.bg(rgb(HOVER)))
+                            .hover(move |s| s.bg(rgb(palette.hover)))
                             .focusable()
                             .tab_stop(true)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -165,13 +172,13 @@ impl Workspace {
         let selected = self.selected.as_ref() == Some(&id);
         let open = self.tree.open.contains_key(&id);
         let (status, tint) = match r.status {
-            Status::Added => ("新增", GAIN),
-            Status::Removed => ("删除", LOSS),
-            Status::TypeChanged => ("替换", 0xbf9ded),
-            Status::Unchanged if r.has_changes => ("内部", GOLD),
-            Status::Unchanged => ("", SUB),
-            Status::Modified if r.size_delta == "0" => ("分配", GOLD),
-            Status::Modified => ("修改", BLUE),
+            Status::Added => ("新增", palette.gain),
+            Status::Removed => ("删除", palette.loss),
+            Status::TypeChanged => ("替换", palette.violet),
+            Status::Unchanged if r.has_changes => ("内部", palette.warning),
+            Status::Unchanged => ("", palette.sub),
+            Status::Modified if r.size_delta == "0" => ("分配", palette.warning),
+            Status::Modified => ("修改", palette.accent),
         };
         let arrow = row()
             .id(("arrow", i))
@@ -182,7 +189,7 @@ impl Workspace {
             .when(expandable, |d| {
                 d.child(if open { "▾" } else { "▸" })
                     .font_family("Segoe UI Symbol")
-                    .text_color(rgb(SUB))
+                    .text_color(rgb(palette.sub))
                     .aria_label(if open { "收起" } else { "展开" })
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         cx.stop_propagation();
@@ -199,9 +206,16 @@ impl Workspace {
             .child(arrow)
             .child(self.icon(icon_key(r)))
             .child(
-                label(r.name.clone(), if selected { GOLD } else { TEXT })
-                    .truncate()
-                    .flex_1(),
+                label(
+                    r.name.clone(),
+                    if selected {
+                        palette.accent
+                    } else {
+                        palette.text
+                    },
+                )
+                .truncate()
+                .flex_1(),
             )
             .when(!status.is_empty(), |d| {
                 d.child(label(status, tint).text_size(px(11.)).flex_none())
@@ -233,16 +247,22 @@ impl Workspace {
             r.changed_descendant_count
         );
         base.bg(rgb(if selected {
-            0x423a31
+            palette.selected
         } else if i.is_multiple_of(2) {
-            BASE
+            palette.base
         } else {
-            0x1f222e
+            palette.stripe
         }))
         .role(Role::TreeItem)
         .cursor_pointer()
-        .hover(move |s| if !selected { s.bg(rgb(HOVER)) } else { s })
-        .tooltip(tip(info))
+        .hover(move |s| {
+            if !selected {
+                s.bg(rgb(palette.hover))
+            } else {
+                s
+            }
+        })
+        .tooltip(palette.tip(info))
         .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
             this.tree_focus.focus(w, cx);
             this.select(Some(id.clone()), cx);
@@ -252,25 +272,29 @@ impl Workspace {
         }))
         .child(name)
         .child(
-            number(signed(delta), color(delta))
+            number(signed(delta), palette.delta(delta))
                 .w(px(COLS[1].1))
                 .text_right()
                 .pr_2(),
         )
         .children([data(&r.before), data(&r.after)].map(|n| {
-            number(n.as_deref().map(amount).unwrap_or_else(|| "—".into()), SUB)
-                .w(px(COLS[2].1))
-                .text_right()
-                .pr_2()
+            number(
+                n.as_deref().map(amount).unwrap_or_else(|| "—".into()),
+                palette.sub,
+            )
+            .w(px(COLS[2].1))
+            .text_right()
+            .pr_2()
         }))
         .children(
             [kind(r), date(&r.before), date(&r.after), attrs]
                 .into_iter()
                 .enumerate()
-                .map(|(j, v)| label(v, SUB).w(px(COLS[j + 4].1)).truncate().px_2()),
+                .map(|(j, v)| label(v, palette.sub).w(px(COLS[j + 4].1)).truncate().px_2()),
         )
     }
     pub(super) fn tree_panel(&self, viewport: f32, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
         // Keep the change column visible next to names, including at minimum width.
         let name_width = (viewport - COLS[1].1 - 8.).clamp(180., COLS[0].1);
         let width = name_width + COLS[1..].iter().map(|(_, w)| w).sum::<f32>();
@@ -279,24 +303,26 @@ impl Workspace {
             .flex_none()
             .px_2()
             .gap_2()
-            .child(label("目录树", TEXT).font_weight(FontWeight::SEMIBOLD))
+            .child(label("目录树", palette.text).font_weight(FontWeight::SEMIBOLD))
             .child(div().flex_1())
             .child(
-                toggle(
-                    "only",
-                    if self.tree.changed {
-                        "✓ 仅变化"
-                    } else {
-                        "仅变化"
-                    },
-                    self.tree.changed,
-                )
-                .px_2()
-                .on_click(cx.listener(|this, _, _, cx| this.change_filter(cx))),
+                palette
+                    .toggle(
+                        "only",
+                        if self.tree.changed {
+                            "✓ 仅变化"
+                        } else {
+                            "仅变化"
+                        },
+                        self.tree.changed,
+                    )
+                    .px_2()
+                    .on_click(cx.listener(|this, _, _, cx| this.change_filter(cx))),
             )
             .when(!self.show_map, |d| {
                 d.child(
-                    primary("expand-chart", "展开占用图")
+                    palette
+                        .primary("expand-chart", "展开占用图")
                         .on_click(cx.listener(|this, _, _, cx| this.set_map(true, cx))),
                 )
             });
@@ -349,7 +375,7 @@ impl Workspace {
             .overflow_hidden()
             .child(controls)
             .when_some(self.tree.hint.clone(), |d, h| {
-                d.child(label(h, GOLD).px_2().text_size(px(12.)))
+                d.child(label(h, palette.warning).px_2().text_size(px(12.)))
             })
             .child(row().flex_1().min_h_0().child(body).child(self.scrollbar(
                 self.tree.scroll.0.borrow().base_handle.clone(),

@@ -1,40 +1,26 @@
 [package]
 name = "wiztree-diff"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-default-run = "wiztree-diff"
+
 [features]
-default = ["legacy"]
-legacy = ["dep:tauri-build", "dep:tauri", "dep:tauri-plugin-dialog"]
-native = ["dep:rfd", "dep:gpui", "dep:gpui_platform", "dep:image", "dep:winresource"]
-desktop-test = ["native", "gpui_platform/test-support"]
-[[bin]]
-name = "wiztree-diff"
-path = "src/main.rs"
-required-features = ["legacy"]
-[[bin]]
-name = "native"
-path = "src/native.rs"
-required-features = ["native"]
+desktop-test = ["gpui_platform/test-support"]
+
 [lib]
 name = "wiztree_diff_lib"
-crate-type = ["rlib"]
+
 [build-dependencies]
-tauri-build = { version = "2", optional = true }
-winresource = { version = "0.1", optional = true }
+winresource = "0.1"
+
 [dependencies]
-tauri = { version = "2", optional = true }
-tauri-plugin-dialog = { version = "2", optional = true }
-rfd = { version = "0.16", default-features = false, optional = true }
-gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"], optional = true }
-gpui_platform = { version = "=0.3.0", default-features = false, optional = true }
-image = { version = "0.25", default-features = false, optional = true }
+rfd = { version = "0.16", default-features = false }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform = { version = "=0.3.0", default-features = false }
+image = { version = "0.25", default-features = false }
 csv = "1"
 hashbrown = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-png = "0.17"
-base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

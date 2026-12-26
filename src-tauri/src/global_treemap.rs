@@ -4,8 +4,6 @@ use crate::{
     store::{Comparison, FileAggregate, NodeId},
     types::*,
 };
-#[cfg(feature = "legacy")]
-use base64::Engine;
 use std::collections::VecDeque;
 
 pub const ATLAS_WIDTH: u32 = 2400;
@@ -340,7 +338,7 @@ fn partition(items: &mut [Item], rect: BoxRect, total: u64, control: &JobControl
     Ok(())
 }
 // Only before container content rectangles are retained temporarily. No before
-// PNG, labels, full frame, spatial index, or file geometry is generated.
+// pixel buffer, labels, spatial index, or file geometry is generated.
 fn container_slot(c: &Comparison, node: NodeId) -> usize {
     if node == 0 {
         0
@@ -743,29 +741,10 @@ impl TreemapLayout {
         let exported = self.exported;
         let labels = self.labels.clone();
         let rendered = self.rendered;
-        #[cfg(feature = "legacy")]
-        let image_data_url = {
-            let mut buffer = Vec::new();
-            let mut encoder = png::Encoder::new(&mut buffer, ATLAS_WIDTH, ATLAS_HEIGHT);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::Fast);
-            encoder
-                .write_header()
-                .map_err(png_error)?
-                .write_image_data(&rgba)
-                .map_err(png_error)?;
-            format!(
-                "data:image/png;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(buffer)
-            )
-        };
         Ok(FullTreemapData {
             comparison_id: self.comparison_id.clone(),
             layout_id: layout_id.to_owned(),
             rgba,
-            #[cfg(feature = "legacy")]
-            image_data_url,
             atlas_width: ATLAS_WIDTH,
             atlas_height: ATLAS_HEIGHT,
             file_count: aggregate.files[side(self.mode)],
@@ -873,9 +852,9 @@ impl TreemapLayout {
     }
     fn paint(&self, c: &Comparison, control: &JobControl, pixels: &mut [u8]) -> Result<()> {
         let mut ticks = 0u64;
-        for p in pixels.chunks_exact_mut(4) {
-            p.copy_from_slice(&[36, 41, 55, 255]);
-        }
+        // The atlas is transparent over the GPUI plot background. Retain straight
+        // alpha so a theme change never requires a new layout or a second texture.
+        const TILE_ALPHA: f64 = 85.;
         for item in self.items.iter().copied() {
             control.check()?;
             if !item.leaf() || !item.visible(c, self.mode) {
@@ -892,10 +871,6 @@ impl TreemapLayout {
                 ""
             } else {
                 c.extension(item.node)
-            });
-            // Keep the hue shared with the extension swatch. Muted tiles leave room for labels.
-            let color = std::array::from_fn::<_, 3, _>(|i| {
-                ([24., 29., 43.][i] + color[i] as f64 * 0.36) as u8
             });
             let x0 = x.floor().max(0.0) as u32;
             let y0 = y.floor().max(0.0) as u32;
@@ -926,10 +901,18 @@ impl TreemapLayout {
                         1.0
                     };
                     let i = ((py * ATLAS_WIDTH + px) * 4) as usize;
-                    for channel in 0..3 {
-                        pixels[i + channel] = (pixels[i + channel] as f64 * (1.0 - coverage)
-                            + color[channel] as f64 * cushion * edge * coverage)
-                            .round() as u8;
+                    let retained = f64::from(pixels[i + 3]) * (1. - coverage);
+                    let layer = TILE_ALPHA * coverage;
+                    let alpha = retained + layer;
+                    if alpha > 0. {
+                        let mix = layer / alpha;
+                        for channel in 0..3 {
+                            pixels[i + channel] = (f64::from(pixels[i + channel]) * (1. - mix)
+                                + f64::from(color[channel]) * cushion * edge * mix)
+                                .round() as u8;
+                        }
+                        // Even subpixel files contribute to the rendered result.
+                        pixels[i + 3] = alpha.round().max(1.) as u8;
                     }
                 }
             }
@@ -947,12 +930,12 @@ impl TreemapLayout {
             let (x, y, ex, ey) = pixel_bounds(item.rect);
             if ex > x && ey > y {
                 for px in x..ex {
-                    darken(pixels, px, y);
-                    darken(pixels, px, ey - 1);
+                    divider(pixels, px, y);
+                    divider(pixels, px, ey - 1);
                 }
                 for py in y..ey {
-                    darken(pixels, x, py);
-                    darken(pixels, ex - 1, py);
+                    divider(pixels, x, py);
+                    divider(pixels, ex - 1, py);
                 }
             }
         }
@@ -977,10 +960,6 @@ impl TreemapLayout {
         }
         Ok(())
     }
-}
-#[cfg(feature = "legacy")]
-fn png_error(error: png::EncodingError) -> ApiError {
-    ApiError::new("IMAGE_ERROR", error.to_string())
 }
 fn frame_warnings(mode: ChartMode) -> Vec<String> {
     let mut warnings=vec!["全局实际文件汇总；目录标题和边距是结构装饰，不另计占用。零权重文件计入数量但不占面积。有限深度下，截断目录包含全部后代文件，选择隐藏文件会定位到可见祖先。".into()];
@@ -1054,6 +1033,7 @@ fn border(
                 for py in [y + layer, ey - 1 - layer] {
                     let i = ((py * ATLAS_WIDTH + px) * 4) as usize;
                     pixels[i..i + 3].copy_from_slice(&color);
+                    pixels[i + 3] = 211;
                 }
             }
         }
@@ -1062,16 +1042,15 @@ fn border(
                 for px in [x + layer, ex - 1 - layer] {
                     let i = ((py * ATLAS_WIDTH + px) * 4) as usize;
                     pixels[i..i + 3].copy_from_slice(&color);
+                    pixels[i + 3] = 211;
                 }
             }
         }
     }
 }
-fn darken(pixels: &mut [u8], x: u32, y: u32) {
+fn divider(pixels: &mut [u8], x: u32, y: u32) {
     if x < ATLAS_WIDTH && y < ATLAS_HEIGHT {
         let i = ((y * ATLAS_WIDTH + x) * 4) as usize;
-        for c in 0..3 {
-            pixels[i + c] = (pixels[i + c] as u16 * 3 / 4) as u8;
-        }
+        pixels[i..i + 4].copy_from_slice(&[103, 125, 148, 90]);
     }
 }

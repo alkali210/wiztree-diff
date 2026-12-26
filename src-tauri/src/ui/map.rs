@@ -196,6 +196,7 @@ impl Workspace {
         }
     }
     fn plot(&self, frame: Rc<Frame>, cx: &Context<Self>) -> Stateful<Div> {
+        let palette = self.palette;
         let bounds = self.chart.bounds.clone();
         let weak = cx.weak_entity();
         let selected = self.selected.as_ref().and_then(|id| {
@@ -217,9 +218,10 @@ impl Workspace {
                     });
                 }
                 for item in &frame.data.labels {
-                    paint_label(b, item, w, cx)
+                    paint_label(palette, b, item, w, cx)
                 }
-                for (rect, c, width) in [(hover, 0xc4cfe4, 1.), (selected, GOLD, 2.)] {
+                for (rect, c, width) in [(hover, palette.text, 1.), (selected, palette.accent, 2.)]
+                {
                     if let Some(r) = rect {
                         let box_ = project(b, r.x, r.y, r.width, r.height);
                         w.paint_quad(
@@ -232,6 +234,7 @@ impl Workspace {
         .size_full();
         let mut plot = div()
             .id("plot")
+            .bg(rgb(palette.plot))
             .relative()
             .size_full()
             .overflow_hidden()
@@ -252,7 +255,7 @@ impl Workspace {
                 } else {
                     "当前指标没有非零占用"
                 },
-                SUB,
+                palette.sub,
             )));
         }
         if let Some((pos, hit)) = &self.chart.hover {
@@ -281,11 +284,11 @@ impl Workspace {
                     .w(px(316.).min(b.size.width - px(6.)))
                     .p_2()
                     .rounded(px(4.))
-                    .bg(rgb(BACK))
+                    .bg(rgb(palette.surface))
                     .border_1()
-                    .border_color(rgb(EDGE))
-                    .child(label(hit.path.clone(), TEXT).line_clamp(2))
-                    .child(label(detail, GOLD))
+                    .border_color(rgb(palette.edge))
+                    .child(label(hit.path.clone(), palette.text).line_clamp(2))
+                    .child(label(detail, palette.accent))
                     .child(label(
                         format!(
                             "{} B   {}",
@@ -298,18 +301,19 @@ impl Workspace {
                                 &hit.extension
                             }
                         ),
-                        MUTED,
+                        palette.muted,
                     )),
             );
         }
         plot
     }
     pub(super) fn map_panel(&self, width: f32, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
         let mut panel = col()
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(rgb(BACK))
+            .bg(rgb(palette.surface))
             .px_3()
             .pb_2();
         if let Some(error) = &self.chart.error {
@@ -317,10 +321,11 @@ impl Workspace {
                 .justify_center()
                 .items_center()
                 .gap_3()
-                .child(label(error.clone(), LOSS))
+                .child(label(error.clone(), palette.loss))
                 .child(
-                    button("retry-map", "重试")
-                        .bg(rgb(HOVER))
+                    palette
+                        .button("retry-map", "重试")
+                        .bg(rgb(palette.hover))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.chart.invalidate(&this.service);
                             this.refresh(cx)
@@ -331,7 +336,7 @@ impl Workspace {
             return panel
                 .justify_center()
                 .items_center()
-                .child(label("正在计算全局占用图…", SUB));
+                .child(label("正在计算全局占用图…", palette.sub));
         }
         let Some(frame) = self.chart.next.as_ref().or(self.chart.current.as_ref()) else {
             return panel;
@@ -347,18 +352,24 @@ impl Workspace {
                 } else {
                     "文件路径合计"
                 },
-                MUTED,
+                palette.muted,
             ))
-            .child(number(amount(&d.weight_total), TEXT))
+            .child(number(amount(&d.weight_total), palette.text))
             .when(delta, |r| {
-                r.child(label("净值", MUTED)).child(number(
+                r.child(label("净值", palette.muted)).child(number(
                     signed(value(&d.net_delta)),
-                    color(value(&d.net_delta)),
+                    palette.delta(value(&d.net_delta)),
                 ))
             });
         let breakdown = row().gap_2().when(delta, |r| {
-            r.child(number(format!("+{}", amount(&d.positive_total)), GAIN))
-                .child(number(format!("−{}", amount(&d.negative_total)), LOSS))
+            r.child(number(
+                format!("+{}", amount(&d.positive_total)),
+                palette.gain,
+            ))
+            .child(number(
+                format!("−{}", amount(&d.negative_total)),
+                palette.loss,
+            ))
         });
         let scope = if self.metric == Metric::Allocated {
             "按路径分配 · 不去重"
@@ -371,7 +382,7 @@ impl Workspace {
             .flex_none()
             .text_size(px(12.))
             .overflow_hidden()
-            .tooltip(tip(format!(
+            .tooltip(palette.tip(format!(
                 "{} 个文件  ·  {} 个图块  ·  新增 {} 个文件\n{}\n{}",
                 count(d.file_count),
                 count(d.rendered_block_count),
@@ -388,7 +399,7 @@ impl Workspace {
                         .child(
                             breakdown
                                 .child(div().flex_1())
-                                .child(label(scope, MUTED).truncate()),
+                                .child(label(scope, palette.muted).truncate()),
                         )
                 } else {
                     h.flex_row()
@@ -398,7 +409,7 @@ impl Workspace {
                         .child(heading)
                         .child(breakdown)
                         .child(div().flex_1())
-                        .child(label(scope, MUTED).truncate())
+                        .child(label(scope, palette.muted).truncate())
                 }
             });
         panel = panel.child(header);
@@ -418,7 +429,13 @@ fn project(b: Bounds<Pixels>, x: f64, y: f64, width: f64, height: f64) -> Bounds
         size(b.size.width * width as f32, b.size.height * height as f32),
     )
 }
-fn paint_label(bounds: Bounds<Pixels>, item: &TreemapLabel, w: &mut Window, cx: &mut App) {
+fn paint_label(
+    palette: &Palette,
+    bounds: Bounds<Pixels>,
+    item: &TreemapLabel,
+    w: &mut Window,
+    cx: &mut App,
+) {
     let rect = project(bounds, item.x, item.y, item.width, item.height);
     let directory = item.kind == NodeKind::Directory;
     if rect.size.width < px(42.) || rect.size.height < px(14.) {
@@ -430,8 +447,12 @@ fn paint_label(bounds: Bounds<Pixels>, item: &TreemapLabel, w: &mut Window, cx: 
         let run = style.to_run(s.len());
         w.text_system().shape_line(s.into(), px(12.), &[run], None)
     };
-    let mut name = shape(item.name.replace(['\n', '\r'], " "), TEXT, &mut style);
-    let value = shape(amount(&item.weight), SUB, &mut style);
+    let mut name = shape(
+        item.name.replace(['\n', '\r'], " "),
+        palette.text,
+        &mut style,
+    );
+    let value = shape(amount(&item.weight), palette.sub, &mut style);
     let x = rect.origin.x + px(6.);
     let y = rect.origin.y
         + if directory {
@@ -447,12 +468,12 @@ fn paint_label(bounds: Bounds<Pixels>, item: &TreemapLabel, w: &mut Window, cx: 
         available
     };
     if name.width() > name_width {
-        let suffix = shape("…".into(), TEXT, &mut style);
+        let suffix = shape("…".into(), palette.text, &mut style);
         let end = name.index_for_x(name_width - suffix.width()).unwrap_or(0);
         let Some(prefix) = name.text.get(..end).filter(|s| !s.is_empty()) else {
             return;
         };
-        name = shape(format!("{prefix}…"), TEXT, &mut style);
+        name = shape(format!("{prefix}…"), palette.text, &mut style);
     }
     if directory {
         let [r, g, b] = extension_color(&item.name);

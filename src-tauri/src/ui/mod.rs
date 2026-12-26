@@ -23,6 +23,8 @@ fn defer_treemap(before: u64, after: u64) -> bool {
 }
 
 pub struct Workspace {
+    theme: Theme,
+    palette: &'static Palette,
     service: AppState,
     info: inspector::Inspector,
     focus: FocusHandle,
@@ -58,7 +60,15 @@ impl Workspace {
         // Switching panels can remove the focused button. Keep Tab and Escape usable.
         cx.on_focus_lost(window, |this, w, cx| this.focus.focus(w, cx))
             .detach();
+        cx.observe_window_appearance(window, |this, w, cx| {
+            if this.theme == Theme::System {
+                this.update_theme(Theme::System, w.appearance(), cx);
+            }
+        })
+        .detach();
         Self {
+            theme: Theme::Light,
+            palette: Theme::Light.palette(window.appearance()),
             service: AppState::new(),
             info: Default::default(),
             focus,
@@ -142,18 +152,22 @@ impl Workspace {
         cx.notify();
     }
     fn root_buttons(&self, s: &ComparisonSummary, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
         row().gap_2().children(
             [
                 (SnapshotSide::Before, "之前", &s.before),
                 (SnapshotSide::After, "之后", &s.after),
             ]
             .map(|(side, title, src)| {
-                button(
-                    title,
-                    format!("{}导出根  {}  ›", title, count(src.root_count)),
-                )
-                .bg(rgb(PANEL))
-                .on_click(cx.listener(move |this, _, _, cx| this.open_roots(side, vec![None], cx)))
+                palette
+                    .button(
+                        title,
+                        format!("{}导出根  {}  ›", title, count(src.root_count)),
+                    )
+                    .bg(rgb(palette.panel))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.open_roots(side, vec![None], cx)),
+                    )
             }),
         )
     }
@@ -164,6 +178,7 @@ impl Workspace {
         history: &[Option<String>],
         cx: &Context<Self>,
     ) -> Div {
+        let palette = self.palette;
         let prev = history[..history.len() - 1].to_vec();
         let mut next = history.to_vec();
         next.push(page.next_cursor.clone());
@@ -185,23 +200,24 @@ impl Workspace {
                             },
                             count(page.total_roots)
                         ),
-                        TEXT,
+                        palette.text,
                     ))
                     .child(div().flex_1())
                     .when(!prev.is_empty(), |d| {
-                        d.child(button("prev", "上一页").on_click(cx.listener(
+                        d.child(palette.button("prev", "上一页").on_click(cx.listener(
                             move |this, _, _, cx| this.open_roots(side, prev.clone(), cx),
                         )))
                     })
-                    .child(number(format!("{}", history.len()), GOLD))
+                    .child(number(format!("{}", history.len()), palette.accent))
                     .when(page.next_cursor.is_some(), |d| {
-                        d.child(button("next", "下一页").on_click(cx.listener(
+                        d.child(palette.button("next", "下一页").on_click(cx.listener(
                             move |this, _, _, cx| this.open_roots(side, next.clone(), cx),
                         )))
                     })
                     .child(
-                        button("close-roots", "返回")
-                            .bg(rgb(HOVER))
+                        palette
+                            .button("close-roots", "返回")
+                            .bg(rgb(palette.hover))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.roots = None;
                                 cx.notify()
@@ -227,25 +243,25 @@ impl Workspace {
                                     .h(px(32.))
                                     .flex_none()
                                     .gap_4()
-                                    .bg(rgb(PANEL))
+                                    .bg(rgb(palette.panel))
                                     .when(self.confirmed, |d| {
                                         let id = r.node_id.clone();
                                         let folder = r.kind == "directory";
                                         d.cursor_pointer()
                                             .focusable()
                                             .tab_stop(true)
-                                            .hover(|s| s.bg(rgb(HOVER)))
+                                            .hover(move |s| s.bg(rgb(palette.hover)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.roots = None;
                                                 this.show_tree = true;
                                                 this.reveal(id.clone(), folder, false, cx)
                                             }))
                                     })
-                                    .tooltip(tip(r.path.clone()))
-                                    .child(label(r.path.clone(), TEXT).truncate().flex_1())
+                                    .tooltip(palette.tip(r.path.clone()))
+                                    .child(label(r.path.clone(), palette.text).truncate().flex_1())
                                     .child(number(
                                         amount(metric_value(self.metric, &r.size, &r.allocated)),
-                                        SUB,
+                                        palette.sub,
                                     ))
                             })),
                     )
@@ -253,28 +269,31 @@ impl Workspace {
             )
     }
     fn scope_warning(&self, s: &ComparisonSummary, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
         col().flex_1().items_center().justify_center().child(
             col()
                 .w(px(700.))
                 .gap_4()
                 .child(
-                    label("请核对导出范围", GOLD)
+                    label("请核对导出范围", palette.warning)
                         .text_size(px(22.))
                         .line_height(px(32.)),
                 )
-                .children(s.warnings.iter().map(|v| label(v.clone(), TEXT)))
+                .children(s.warnings.iter().map(|v| label(v.clone(), palette.text)))
                 .child(label(
                     "范围不一致或记录不完整时，新增和删除可能只反映导出范围的变化。",
-                    SUB,
+                    palette.sub,
                 ))
                 .child(self.root_buttons(s, cx))
                 .child(
-                    row().child(primary("confirm", "我理解范围限制，继续查看").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.confirmed = true;
-                            this.refresh(cx)
-                        }),
-                    )),
+                    row().child(
+                        palette
+                            .primary("confirm", "我理解范围限制，继续查看")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirmed = true;
+                                this.refresh(cx)
+                            })),
+                    ),
                 ),
         )
     }
@@ -300,6 +319,7 @@ impl Workspace {
 }
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
         self.chart.reap(w);
         let mut root = col()
             .on_mouse_move(cx.listener(Self::dragging))
@@ -307,14 +327,14 @@ impl Render for Workspace {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::stop_drag))
             .size_full()
             .overflow_hidden()
-            .bg(rgb(BASE))
-            .text_color(rgb(TEXT))
+            .bg(rgb(palette.base))
+            .text_color(rgb(palette.text))
             .font_family("Microsoft YaHei UI")
             .text_size(px(13.))
             .line_height(px(20.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .child(titlebar(w));
+            .child(self.titlebar(w, cx));
         if self.summary.is_some() {
             root = root.child(self.inputs(true, cx))
         }
@@ -325,16 +345,16 @@ impl Render for Workspace {
             root = root.child(
                 row()
                     .flex_none()
-                    .bg(rgb(0x3d2c33))
+                    .bg(rgb(palette.error_bg))
                     .px_4()
                     .gap_2()
-                    .child(label(n.clone(), LOSS).flex_1().line_clamp(3))
-                    .child(
-                        button("dismiss", "关闭").on_click(cx.listener(|this, _, _, cx| {
+                    .child(label(n.clone(), palette.loss).flex_1().line_clamp(3))
+                    .child(palette.button("dismiss", "关闭").on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.notice = None;
                             cx.notify()
-                        })),
-                    ),
+                        },
+                    ))),
             );
         }
         if let Some(s) = &self.summary {
@@ -345,11 +365,11 @@ impl Render for Workspace {
                             "之前快照（{}）晚于之后快照（{}），请核对顺序。结果仍按所选顺序显示。",
                             warn.before_time, warn.after_time
                         ),
-                        GOLD,
+                        palette.warning,
                     )
                     .px_4()
                     .py_1()
-                    .bg(rgb(0x383029)),
+                    .bg(rgb(palette.warning_bg)),
                 )
             }
             root.child(if let Some((side, page, history)) = &self.roots {

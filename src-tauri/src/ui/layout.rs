@@ -15,7 +15,7 @@ impl Panels {
         }
     }
     fn widths(&self, width: f32, tree: bool, map: bool, side: bool) -> (f32, f32) {
-        let reserve = if map { 320. } else { 0. } + if tree { 306. } else { 0. };
+        let reserve = if map || !tree { 320. } else { 0. } + if tree { 306. } else { 0. };
         let right = if side {
             self.side_ratio
                 .map_or(320., |r| r * width)
@@ -37,20 +37,12 @@ impl Panels {
 impl Workspace {
     pub(super) fn set_map(&mut self, on: bool, cx: &mut Context<Self>) {
         self.show_map = on;
-        if !on {
-            self.show_tree = true;
-        }
         self.chart.clear_hover();
         self.refresh(cx);
     }
     fn panel(&mut self, n: usize, cx: &mut Context<Self>) {
         match n {
-            0 => {
-                self.show_tree = !self.show_tree;
-                if !self.show_tree {
-                    self.show_map = true
-                }
-            }
+            0 => self.show_tree = !self.show_tree,
             1 => {
                 self.set_map(!self.show_map, cx);
                 return;
@@ -92,12 +84,13 @@ impl Workspace {
         }
     }
     fn split(&self, side: bool, width: f32, cx: &Context<Self>) -> Stateful<Div> {
+        let palette = self.palette;
         div()
             .id(if side { "right-split" } else { "tree-split" })
             .w(px(6.))
             .h_full()
             .flex_none()
-            .bg(rgb(BASE))
+            .bg(rgb(palette.base))
             .role(Role::Splitter)
             .aria_label(if side {
                 "调整检查栏宽度"
@@ -107,8 +100,8 @@ impl Workspace {
             .focusable()
             .tab_stop(true)
             .cursor_col_resize()
-            .hover(|s| s.bg(rgb(EDGE)))
-            .focus_visible(|s| s.bg(rgb(GOLD)))
+            .hover(move |s| s.bg(rgb(palette.edge)))
+            .focus_visible(move |s| s.bg(rgb(palette.accent)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -197,7 +190,14 @@ impl Workspace {
         cx.notify()
     }
     fn toolbar(&self, cx: &Context<Self>) -> Div {
-        let group = || row().flex_none().bg(rgb(BACK)).p(px(2.)).rounded(px(5.));
+        let palette = self.palette;
+        let group = || {
+            row()
+                .flex_none()
+                .bg(rgb(palette.surface))
+                .p(px(2.))
+                .rounded(px(5.))
+        };
         let modes = group().children(
             [
                 (ChartMode::Before, "之前"),
@@ -205,18 +205,22 @@ impl Workspace {
                 (ChartMode::Delta, "差异"),
             ]
             .map(|(m, t)| {
-                toggle(t, t, self.mode == m).on_click(cx.listener(move |this, _, _, cx| {
-                    this.mode = m;
-                    this.refresh(cx)
-                }))
+                palette
+                    .toggle(t, t, self.mode == m)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mode = m;
+                        this.refresh(cx)
+                    }))
             }),
         );
         let metrics = group().children([(Metric::Size, "大小"), (Metric::Allocated, "分配")].map(
             |(m, t)| {
-                toggle(t, t, self.metric == m).on_click(cx.listener(move |this, _, _, cx| {
-                    this.metric = m;
-                    this.refresh(cx)
-                }))
+                palette.toggle(t, t, self.metric == m).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.metric = m;
+                        this.refresh(cx)
+                    },
+                ))
             },
         ));
         let input = div()
@@ -231,29 +235,30 @@ impl Workspace {
             .line_height(px(26.))
             .cursor_text()
             .text_center()
-            .bg(rgb(BACK))
+            .bg(rgb(palette.surface))
             .rounded(px(3.))
             .border_1()
-            .border_color(rgb(EDGE))
-            .focus(|s| s.border_color(rgb(GOLD)))
-            .tooltip(tip("最大目录深度，0 表示无限制。输入数字后按 Enter 应用。"))
+            .border_color(rgb(palette.edge))
+            .focus(move |s| s.border_color(rgb(palette.accent)))
+            .tooltip(palette.tip("最大目录深度，0 表示无限制。输入数字后按 Enter 应用。"))
             .child(self.chart.input.clone())
             .on_key_down(cx.listener(Self::depth_key));
         let depth = row()
             .gap_1()
             .flex_none()
-            .child(label("深度", SUB))
-            .child(button("less", "−").px_2().on_click(
+            .child(label("深度", palette.sub))
+            .child(palette.button("less", "−").px_2().on_click(
                 cx.listener(|this, _, _, cx| this.depth(this.chart.depth.saturating_sub(1), cx)),
             ))
             .child(input)
-            .child(button("more", "+").px_2().on_click(
+            .child(palette.button("more", "+").px_2().on_click(
                 cx.listener(|this, _, _, cx| this.depth(this.chart.depth.saturating_add(1), cx)),
             ))
             .when(self.chart.input != self.chart.depth.to_string(), |d| {
                 d.child(
-                    button("apply", "应用")
-                        .text_color(rgb(GOLD))
+                    palette
+                        .button("apply", "应用")
+                        .text_color(rgb(palette.accent))
                         .on_click(cx.listener(|this, _, _, cx| this.apply_depth(cx))),
                 )
             });
@@ -267,7 +272,7 @@ impl Workspace {
             .enumerate()
             .map(|(i, (t, on))| {
                 let title = format!("{}{}", if on { "收起" } else { "展开" }, t);
-                let paint = if on { GOLD } else { MUTED };
+                let paint = if on { palette.accent } else { palette.muted };
                 let symbol = row()
                     .w(px(17.))
                     .h(px(14.))
@@ -286,10 +291,11 @@ impl Workspace {
                             .w(px(if i == 1 { 7. } else { 4. }))
                             .bg(rgb(paint)),
                     );
-                toggle(("panel", i), "", on)
+                palette
+                    .toggle(("panel", i), "", on)
                     .px_2()
                     .aria_label(title.clone())
-                    .tooltip(tip(title))
+                    .tooltip(palette.tip(title))
                     .child(symbol)
                     .on_click(cx.listener(move |this, _, _, cx| this.panel(i, cx)))
             }),
@@ -300,7 +306,7 @@ impl Workspace {
             .px_4()
             .gap_3()
             .border_b_1()
-            .border_color(rgb(EDGE))
+            .border_color(rgb(palette.edge))
             .child(self.breadcrumb(cx))
             .child(modes)
             .child(metrics)
@@ -309,6 +315,7 @@ impl Workspace {
     }
 
     pub(super) fn work(&self, s: &ComparisonSummary, w: &Window, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
         let width = f32::from(w.viewport_size().width);
         let (left, right) =
             self.panels
@@ -332,6 +339,25 @@ impl Workspace {
             let map_width = main_width - left - if self.show_tree { 6. } else { 0. };
             body = body.child(self.map_panel(map_width, cx))
         }
+        if !self.show_tree && !self.show_map {
+            body = body.child(
+                row()
+                    .flex_1()
+                    .gap_3()
+                    .justify_center()
+                    .child(
+                        palette
+                            .button("open-tree", "展开目录树")
+                            .bg(rgb(palette.hover))
+                            .on_click(cx.listener(|this, _, _, cx| this.panel(0, cx))),
+                    )
+                    .child(
+                        palette
+                            .primary("open-map", "展开占用图")
+                            .on_click(cx.listener(|this, _, _, cx| this.set_map(true, cx))),
+                    ),
+            );
+        }
         if self.show_side {
             body = body
                 .child(self.split(true, right, cx))
@@ -340,13 +366,13 @@ impl Workspace {
         let mut footer = row()
             .h(px(31.))
             .flex_none()
-            .bg(rgb(BACK))
+            .bg(rgb(palette.surface))
             .border_t_1()
-            .border_color(rgb(EDGE))
+            .border_color(rgb(palette.edge))
             .px_4()
             .gap_4()
             .text_size(px(12.))
-            .text_color(rgb(MUTED));
+            .text_color(rgb(palette.muted));
         footer = footer
             .child(format!("{} 条记录", count(s.before.rows + s.after.rows)))
             .child(format!(

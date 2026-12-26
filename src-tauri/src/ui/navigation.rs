@@ -279,14 +279,16 @@ impl Workspace {
         self.refresh_tree(cx);
     }
     pub(super) fn breadcrumb(&self, cx: &Context<Self>) -> Div {
+        let palette = self.palette;
         let mut trail = row().gap_1().flex_1().min_w_0().overflow_hidden().child(
-            button("home", "工作区")
+            palette
+                .button("home", "工作区")
                 .px_1()
                 .on_click(cx.listener(|this, _, _, cx| this.select(None, cx))),
         );
         let len = self.crumbs.len();
         if len > 3 {
-            trail = trail.child(label("…", MUTED))
+            trail = trail.child(label("…", palette.muted))
         }
         for (i, (id, name)) in self.crumbs.iter().enumerate().skip(len.saturating_sub(3)) {
             let key = id.clone();
@@ -297,13 +299,14 @@ impl Workspace {
                         .flatten()
                         .any(|e| e.kind == "directory")
                 });
-            trail = trail.child(label("›", MUTED)).child(
-                button(("crumb", i), name.clone())
+            trail = trail.child(label("›", palette.muted)).child(
+                palette
+                    .button(("crumb", i), name.clone())
                     .px_1()
                     .flex_shrink(1.)
                     .min_w_0()
                     .truncate()
-                    .tooltip(tip(name.clone()))
+                    .tooltip(palette.tip(name.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.reveal(key.clone(), expand, true, cx)
                     })),

@@ -2,7 +2,6 @@ use crate::{
     global_treemap::TreemapLayout,
     import::{JobControl, Progress},
     store::{self, Comparison},
-    system_icons::IconCache,
     types::*,
 };
 use std::{
@@ -36,9 +35,8 @@ struct Runtime {
 #[derive(Clone)]
 pub struct AppState {
     runtime: Arc<Mutex<Runtime>>,
-    // Geometry, rasterization and encoding share this gate, never the runtime lock.
+    // Serialize expensive layout and raster work without holding the runtime lock.
     render: Arc<Mutex<()>>,
-    pub icons: Arc<IconCache>,
 }
 fn locked<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     mutex
@@ -61,7 +59,6 @@ impl AppState {
                 pending_layout: None,
             })),
             render: Arc::new(Mutex::new(())),
-            icons: Arc::new(IconCache::new()),
         }
     }
     pub fn comparison(&self, id: &str) -> Result<Arc<Comparison>> {
@@ -130,45 +127,31 @@ impl AppState {
         control: Arc<JobControl>,
         before: &Path,
         after: &Path,
-        mut notify: impl FnMut(&JobSummary),
     ) -> Result<JobSummary> {
-        let mut last_emit = Instant::now() - Duration::from_secs(1);
         let mut last_update = Instant::now() - Duration::from_secs(1);
         let mut last_phase: &'static str = "";
         let mut progress = |progress: Progress| {
             let phase_changed = progress.phase != last_phase;
             let completed = progress.total_bytes > 0 && progress.bytes_read >= progress.total_bytes;
-            let should_emit = phase_changed || last_emit.elapsed() >= Duration::from_millis(200);
-            if !should_emit && !completed && last_update.elapsed() < Duration::from_millis(100) {
+            if !phase_changed && !completed && last_update.elapsed() < Duration::from_millis(100) {
                 return;
             }
             last_phase = progress.phase;
             last_update = Instant::now();
-            let summary = if let Ok(mut runtime) = self.runtime.lock() {
-                runtime
-                    .job
-                    .as_mut()
-                    .filter(|job| job.summary.job_id == task_id)
-                    .and_then(|job| {
-                        if job.summary.phase != progress.phase {
-                            job.summary.phase.clear();
-                            job.summary.phase.push_str(progress.phase);
-                        }
-                        job.summary.bytes_read = progress.bytes_read.to_string();
-                        job.summary.total_bytes = progress.total_bytes.to_string();
-                        job.summary.rows = progress.rows;
-                        if should_emit {
-                            last_emit = Instant::now();
-                            Some(job.summary.clone())
-                        } else {
-                            None
-                        }
-                    })
-            } else {
-                None
+            let Ok(mut runtime) = self.runtime.lock() else {
+                return;
             };
-            if let Some(summary) = summary {
-                notify(&summary);
+            if let Some(job) = runtime
+                .job
+                .as_mut()
+                .filter(|job| job.summary.job_id == task_id)
+            {
+                if phase_changed {
+                    job.summary.phase = progress.phase.to_owned();
+                }
+                job.summary.bytes_read = progress.bytes_read.to_string();
+                job.summary.total_bytes = progress.total_bytes.to_string();
+                job.summary.rows = progress.rows;
             }
         };
         let result =
