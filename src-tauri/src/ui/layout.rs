@@ -71,6 +71,15 @@ impl Workspace {
         cx.notify()
     }
     pub(super) fn dragging(&mut self, e: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drag) = &self.scroll_drag {
+            if e.pressed_button == Some(MouseButton::Left) {
+                drag.update(e.position);
+                cx.notify()
+            } else {
+                self.scroll_drag = None
+            }
+            return;
+        }
         if let Some((side, origin, old)) = self.panels.drag {
             if e.pressed_button != Some(MouseButton::Left) {
                 self.panels.drag = None;
@@ -131,11 +140,13 @@ impl Workspace {
             }))
     }
     pub(super) fn cancel_drag(&mut self) {
+        self.scroll_drag = None;
         if let Some((side, _, r)) = self.panels.drag.take() {
             *self.panels.ratio(side) = r;
         }
     }
     pub(super) fn stop_drag(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.scroll_drag = None;
         self.panels.drag = None
     }
     fn depth(&mut self, d: u32, cx: &mut Context<Self>) {

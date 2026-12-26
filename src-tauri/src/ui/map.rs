@@ -17,7 +17,7 @@ pub(super) struct Frame {
 impl Frame {
     fn new(mut data: FullTreemapData) -> Self {
         let mut pixels = std::mem::take(&mut data.rgba);
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2)
         }
         let bgra = image::RgbaImage::from_raw(data.atlas_width, data.atlas_height, pixels)

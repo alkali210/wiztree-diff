@@ -92,7 +92,7 @@ impl IconCache {
                     }
                     cache.order.push_back(norm.clone());
                 }
-                cache.entries.insert(norm, icon);
+                cache.entries.insert(norm, icon.and_then(encode_rgba_png));
             }
             for raw in keys.iter().take(MAX_KEYS_PER_REQUEST) {
                 if !resolved.contains_key(raw) {
@@ -107,9 +107,46 @@ impl IconCache {
     }
 }
 
-#[cfg(windows)]
-fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<String>)> {
+fn encode_rgba_png(data: IconImage) -> Option<String> {
     use base64::Engine;
+    let IconImage {
+        width,
+        height,
+        mut bgra,
+    } = data;
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2)
+    }
+    let mut png_bytes = Vec::with_capacity(2048);
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&bgra).ok()?;
+    }
+    let mut url = String::with_capacity(22 + png_bytes.len().div_ceil(3) * 4);
+    url.push_str("data:image/png;base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(&png_bytes, &mut url);
+    Some(url)
+}
+
+pub struct IconImage {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+pub fn load(keys: &[String]) -> Vec<(String, Option<IconImage>)> {
+    let keys = keys
+        .iter()
+        .take(MAX_KEYS_PER_REQUEST)
+        .map(|k| normalize_key(k))
+        .collect::<Vec<_>>();
+    fetch_system_icons(&keys)
+}
+#[cfg(windows)]
+fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<IconImage>)> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::{
@@ -121,7 +158,9 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<String>
         Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
         System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         UI::{
-            Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES},
+            Shell::{
+                SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
+            },
             WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO},
         },
     };
@@ -159,23 +198,7 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<String>
         }
     }
 
-    fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<String> {
-        let mut png_bytes = Vec::with_capacity(2048);
-        {
-            let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::Fast);
-            let mut writer = encoder.write_header().ok()?;
-            writer.write_image_data(rgba).ok()?;
-        }
-        let mut url = String::with_capacity(22 + png_bytes.len().div_ceil(3) * 4);
-        url.push_str("data:image/png;base64,");
-        base64::engine::general_purpose::STANDARD.encode_string(&png_bytes, &mut url);
-        Some(url)
-    }
-
-    fn hicon_to_data_url(hicon: HICON) -> Option<String> {
+    fn read_icon(hicon: HICON) -> Option<IconImage> {
         let mut info: ICONINFO = unsafe { std::mem::zeroed() };
         if unsafe { GetIconInfo(hicon, &mut info) } == 0 {
             return None;
@@ -252,11 +275,7 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<String>
                 return None;
             }
             let has_alpha = pixels.chunks_exact(4).any(|p| p[3] != 0);
-            if has_alpha {
-                for p in pixels.chunks_exact_mut(4) {
-                    p.swap(0, 2); // BGRA -> RGBA
-                }
-            } else if !info.hbmMask.is_null() {
+            if !has_alpha && !info.hbmMask.is_null() {
                 // Legacy icon without embedded alpha channel: derive transparency from AND mask.
                 let mut mask = vec![0u8; byte_len];
                 let mut mask_bmi = make_bmi(height);
@@ -276,15 +295,13 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<String>
                 }
                 for (p, m) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
                     if m[0] == 0 {
-                        p.swap(0, 2);
                         p[3] = 255;
                     } else {
                         p.copy_from_slice(&[0, 0, 0, 0]);
                     }
                 }
-            } else {
+            } else if !has_alpha {
                 for p in pixels.chunks_exact_mut(4) {
-                    p.swap(0, 2);
                     p[3] = 255;
                 }
             }
@@ -321,7 +338,11 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<String>
             }
         }
 
-        encode_rgba_png(width, height, &pixels)
+        Some(IconImage {
+            width,
+            height,
+            bgra: pixels,
+        })
     }
 
     let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
@@ -350,7 +371,7 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<String>
         };
         let data_url = if ok != 0 && !shfi.hIcon.is_null() {
             let icon = IconGuard(shfi.hIcon);
-            hicon_to_data_url(icon.0)
+            read_icon(icon.0)
         } else {
             None
         };
@@ -360,7 +381,7 @@ fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<String>
 }
 
 #[cfg(not(windows))]
-fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<String>)> {
+fn fetch_system_icons(normalized_keys: &[String]) -> Vec<(String, Option<IconImage>)> {
     normalized_keys.iter().map(|k| (k.clone(), None)).collect()
 }
 

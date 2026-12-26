@@ -12,7 +12,7 @@ pub(crate) fn node_number(id: &str) -> Result<NodeId> {
         .filter(|v| *v > 0)
         .ok_or_else(|| ApiError::new("INVALID_NODE", "无效节点 ID"))
 }
-fn checked_node(comparison: &Comparison, id: &str) -> Result<NodeId> {
+pub fn checked_node(comparison: &Comparison, id: &str) -> Result<NodeId> {
     let node = node_number(id)?;
     if comparison.valid_node(node) {
         Ok(node)

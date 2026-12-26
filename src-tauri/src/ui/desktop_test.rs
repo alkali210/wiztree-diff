@@ -180,6 +180,25 @@ impl Desktop {
                 assert_eq!(s.chart.visible().unwrap().data.layout_id, layout);
             })
             .unwrap();
+        pause(cx, 350).await;
+        self.shot(cx, "tree");
+        self.0
+            .update(cx, |s, _, cx| {
+                let selected = s.selected.clone().unwrap();
+                assert!(s.tree.index(&selected).is_some(), "{:?}", s.tree.hint);
+                s.sort(super::ChildSortBy::Delta, cx);
+                s.sort(super::ChildSortBy::Name, cx);
+            })
+            .unwrap();
+        pause(cx, 250).await;
+        self.0
+            .update(cx, |s, _, cx| {
+                assert!(s.tree.index(s.selected.as_deref().unwrap()).is_some());
+                s.set_map(false, cx);
+            })
+            .unwrap();
+        pause(cx, 150).await;
+        self.shot(cx, "wide");
         self.0
             .update(cx, |s, _, cx| {
                 s.paths[0] = Some(dir.path().join("missing.csv"));

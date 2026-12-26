@@ -1,10 +1,16 @@
 #[cfg(test)]
 mod desktop_test;
 mod format;
+mod icons;
 mod import;
+mod inspector;
 mod layout;
 mod map;
+mod navigation;
+mod scroll;
 mod style;
+mod tree;
+mod tree_model;
 
 use self::{format::*, style::*};
 use gpui::{prelude::*, *};
@@ -14,6 +20,7 @@ use wiztree_diff_lib::{runtime::AppState, types::*};
 const DEFER_ROWS: u64 = 1_000_000;
 pub struct Workspace {
     service: AppState,
+    info: inspector::Inspector,
     focus: FocusHandle,
     paths: [Option<PathBuf>; 2],
     picking: bool,
@@ -26,10 +33,18 @@ pub struct Workspace {
     mode: ChartMode,
     chart: map::Chart,
     panels: layout::Panels,
+    tree: tree_model::Tree,
+    tree_focus: FocusHandle,
+    tree_target: Option<(String, bool)>,
+    details: Option<NodeDetails>,
+    crumbs: Vec<(String, String)>,
+    scroll_drag: Option<scroll::Drag>,
+    icons: icons::Icons,
     selected: Option<String>,
     show_tree: bool,
     show_map: bool,
     show_side: bool,
+    root_scroll: ScrollHandle,
     roots: Option<(SnapshotSide, RootPage, Vec<Option<String>>)>,
 }
 impl Workspace {
@@ -38,6 +53,7 @@ impl Workspace {
         focus.focus(window, cx);
         Self {
             service: AppState::new(),
+            info: Default::default(),
             focus,
             paths: Default::default(),
             picking: false,
@@ -51,9 +67,17 @@ impl Workspace {
             chart: map::Chart::new(),
             panels: Default::default(),
             selected: None,
+            tree: Default::default(),
+            tree_focus: cx.focus_handle().tab_stop(true),
+            tree_target: None,
+            details: None,
+            crumbs: Vec::new(),
+            scroll_drag: None,
+            icons: Default::default(),
             show_tree: false,
             show_map: true,
             show_side: true,
+            root_scroll: ScrollHandle::new(),
             roots: None,
         }
     }
@@ -62,6 +86,14 @@ impl Workspace {
         self.show_tree = !self.show_map;
         self.confirmed = summary.warnings.is_empty();
         self.roots = None;
+        self.info.reset();
+        self.tree.reset(false);
+        self.tree.changed = false;
+        self.tree.sort = ChildSort::default();
+        self.tree_target = None;
+        self.details = None;
+        self.crumbs.clear();
+        self.scroll_drag = None;
         self.selected = None;
         self.chart.depth = 0;
         self.chart.input = "0".into();
@@ -70,6 +102,8 @@ impl Workspace {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_map(cx);
+        self.refresh_tree(cx);
+        self.refresh_inspector(cx);
         cx.notify()
     }
     fn id(&self) -> &str {
@@ -91,7 +125,10 @@ impl Workspace {
             )
         });
         match result {
-            Ok(page) => self.roots = Some((side, page, history)),
+            Ok(page) => {
+                self.root_scroll = ScrollHandle::new();
+                self.roots = Some((side, page, history));
+            }
             Err(e) => self.notice = Some(message(e)),
         }
         cx.notify();
@@ -164,25 +201,47 @@ impl Workspace {
                     ),
             )
             .child(
-                col()
-                    .id(("roots", history.len()))
-                    .overflow_y_scroll()
+                row()
                     .flex_1()
-                    .children(page.rows.iter().enumerate().map(|(i, r)| {
-                        row()
-                            .id(("root", i))
-                            .px_3()
-                            .h(px(32.))
-                            .flex_none()
-                            .gap_4()
-                            .bg(rgb(PANEL))
-                            .tooltip(tip(r.path.clone()))
-                            .child(label(r.path.clone(), TEXT).truncate().flex_1())
-                            .child(number(
-                                amount(metric_value(self.metric, &r.size, &r.allocated)),
-                                SUB,
-                            ))
-                    })),
+                    .min_h_0()
+                    .child(
+                        col()
+                            .id(("roots", history.len()))
+                            .h_full()
+                            .min_w_0()
+                            .track_scroll(&self.root_scroll)
+                            .overflow_y_scroll()
+                            .flex_1()
+                            .children(page.rows.iter().enumerate().map(|(i, r)| {
+                                row()
+                                    .id(("root", i))
+                                    .px_3()
+                                    .h(px(32.))
+                                    .flex_none()
+                                    .gap_4()
+                                    .bg(rgb(PANEL))
+                                    .when(self.confirmed, |d| {
+                                        let id = r.node_id.clone();
+                                        let folder = r.kind == "directory";
+                                        d.cursor_pointer()
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .hover(|s| s.bg(rgb(HOVER)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.roots = None;
+                                                this.show_tree = true;
+                                                this.reveal(id.clone(), folder, false, cx)
+                                            }))
+                                    })
+                                    .tooltip(tip(r.path.clone()))
+                                    .child(label(r.path.clone(), TEXT).truncate().flex_1())
+                                    .child(number(
+                                        amount(metric_value(self.metric, &r.size, &r.allocated)),
+                                        SUB,
+                                    ))
+                            })),
+                    )
+                    .child(self.scrollbar(self.root_scroll.clone(), false, "root-v", cx)),
             )
     }
     fn scope_warning(&self, s: &ComparisonSummary, cx: &Context<Self>) -> Div {
@@ -210,25 +269,6 @@ impl Workspace {
                     )),
                 ),
         )
-    }
-    fn reveal(&mut self, id: String, _expand: bool, _changes: bool, cx: &mut Context<Self>) {
-        self.selected = Some(id);
-        cx.notify()
-    }
-    fn breadcrumb(&self, _: &Context<Self>) -> Div {
-        row().flex_1().min_w_0().child(label("工作区", SUB))
-    }
-    fn tree_panel(&self, cx: &Context<Self>) -> Div {
-        col().h_full().child(
-            button("open-map", "展开占用图")
-                .on_click(cx.listener(|this, _, _, cx| this.set_map(true, cx))),
-        )
-    }
-    fn inspector(&self, s: &ComparisonSummary, cx: &Context<Self>) -> Div {
-        col()
-            .h_full()
-            .bg(rgb(PANEL))
-            .child(self.root_buttons(s, cx))
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         match e.keystroke.key.as_str() {
