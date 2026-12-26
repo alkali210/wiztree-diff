@@ -4,12 +4,13 @@ use crate::{
     store::{Comparison, FileAggregate, NodeId},
     types::*,
 };
+#[cfg(feature = "legacy")]
 use base64::Engine;
 use std::collections::VecDeque;
 
-pub const ATLAS_WIDTH: u32 = 4096;
-pub const ATLAS_HEIGHT: u32 = 1024;
-const DIRECTORY_HEADER: f64 = 64.0;
+pub const ATLAS_WIDTH: u32 = 2400;
+pub const ATLAS_HEIGHT: u32 = 1600;
+const DIRECTORY_HEADER: f64 = 48.0;
 const DIRECTORY_GUTTER: f64 = 8.0;
 const LEAF: u8 = 1;
 const OWN: u8 = 2;
@@ -424,7 +425,6 @@ pub struct TreemapLayout {
     locations: Vec<u32>,
     spatial: Vec<SpatialNode>,
     spatial_items: Vec<u32>,
-    png: Vec<u8>,
     positive: u64,
     negative: u64,
     exported: i128,
@@ -449,7 +449,6 @@ impl TreemapLayout {
             locations: zeroes(c.nodes.len() + 1, u32::MAX)?,
             spatial: Vec::new(),
             spatial_items: Vec::new(),
-            png: Vec::new(),
             positive: 0,
             negative: 0,
             exported: 0,
@@ -521,19 +520,6 @@ impl TreemapLayout {
         }
         drop(reference);
         result.index(c, control)?;
-        let mut pixels = zeroes(ATLAS_WIDTH as usize * ATLAS_HEIGHT as usize * 4, 0u8)?;
-        result.paint(c, control, &mut pixels)?;
-        {
-            let mut encoder = png::Encoder::new(&mut result.png, ATLAS_WIDTH, ATLAS_HEIGHT);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::Fast);
-            encoder
-                .write_header()
-                .map_err(png_error)?
-                .write_image_data(&pixels)
-                .map_err(png_error)?;
-        }
         result.finish_metadata(c, control)?;
         control.check()?;
         Ok(result)
@@ -607,7 +593,6 @@ impl TreemapLayout {
             + self.locations.capacity() * 4
             + self.spatial.capacity() * std::mem::size_of::<SpatialNode>()
             + self.spatial_items.capacity() * 4
-            + self.png.capacity()
             + self.labels.capacity() * std::mem::size_of::<TreemapLabel>()
             + self
                 .labels
@@ -738,7 +723,19 @@ impl TreemapLayout {
         }))
     }
     pub fn frame(&self, c: &Comparison, layout_id: &str) -> Result<FullTreemapData> {
+        self.rasterize(c, layout_id, &JobControl::new())
+    }
+    pub fn rasterize(
+        &self,
+        c: &Comparison,
+        layout_id: &str,
+        control: &JobControl,
+    ) -> Result<FullTreemapData> {
         c.check_id(&self.comparison_id)?;
+        control.check()?;
+        let mut rgba = zeroes(ATLAS_WIDTH as usize * ATLAS_HEIGHT as usize * 4, 0u8)?;
+        self.paint(c, control, &mut rgba)?;
+        control.check()?;
         let aggregate = c.aggregate(0);
         let weights = values(aggregate, self.metric);
         let positive = self.positive;
@@ -746,12 +743,28 @@ impl TreemapLayout {
         let exported = self.exported;
         let labels = self.labels.clone();
         let rendered = self.rendered;
-        let mut image_data_url = String::with_capacity(22 + self.png.len().div_ceil(3) * 4);
-        image_data_url.push_str("data:image/png;base64,");
-        base64::engine::general_purpose::STANDARD.encode_string(&self.png, &mut image_data_url);
+        #[cfg(feature = "legacy")]
+        let image_data_url = {
+            let mut buffer = Vec::new();
+            let mut encoder = png::Encoder::new(&mut buffer, ATLAS_WIDTH, ATLAS_HEIGHT);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            encoder
+                .write_header()
+                .map_err(png_error)?
+                .write_image_data(&rgba)
+                .map_err(png_error)?;
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(buffer)
+            )
+        };
         Ok(FullTreemapData {
             comparison_id: self.comparison_id.clone(),
             layout_id: layout_id.to_owned(),
+            rgba,
+            #[cfg(feature = "legacy")]
             image_data_url,
             atlas_width: ATLAS_WIDTH,
             atlas_height: ATLAS_HEIGHT,
@@ -813,7 +826,9 @@ impl TreemapLayout {
             }
             let expected_directory = item.header() > 0.0;
             let eligible = expected_directory
-                || (item.leaf() && item.rect.w * 4096.0 >= 96.0 && item.rect.h * 1024.0 >= 22.0);
+                || (item.leaf()
+                    && item.rect.w * ATLAS_WIDTH as f64 >= 96.0
+                    && item.rect.h * ATLAS_HEIGHT as f64 >= 22.0);
             let actual_directory = if matches!(self.mode, ChartMode::Delta) {
                 c.container(item.node)
             } else {
@@ -920,8 +935,8 @@ impl TreemapLayout {
             if item.leaf()
                 || !c.node(item.node).expandable
                 || !item.visible(c, self.mode)
-                || item.rect.w * 4096.0 < 8.0
-                || item.rect.h * 1024.0 < 8.0
+                || item.rect.w * (ATLAS_WIDTH as f64) < 8.0
+                || item.rect.h * (ATLAS_HEIGHT as f64) < 8.0
             {
                 continue;
             }
@@ -959,6 +974,7 @@ impl TreemapLayout {
         Ok(())
     }
 }
+#[cfg(feature = "legacy")]
 fn png_error(error: png::EncodingError) -> ApiError {
     ApiError::new("IMAGE_ERROR", error.to_string())
 }

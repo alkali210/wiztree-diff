@@ -1,7 +1,6 @@
-use base64::Engine;
 use std::{cell::RefCell, collections::HashMap, ops::Deref};
 use wiztree_diff_lib::{
-    global_treemap::TreemapLayout,
+    global_treemap::{TreemapLayout, ATLAS_HEIGHT, ATLAS_WIDTH},
     import::{self, JobControl},
     store::{self, Comparison},
     types::{
@@ -511,8 +510,19 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
                     Metric::Size => aggregate.size[side],
                     Metric::Allocated => aggregate.allocated[side],
                 };
-                let content = (p.width - if header > 0.0 { 16.0 / 4096.0 } else { 0.0 })
-                    * (p.height - header - if header > 0.0 { 8.0 / 1024.0 } else { 0.0 });
+                let content = (p.width
+                    - if header > 0.0 {
+                        16.0 / (ATLAS_WIDTH as f64)
+                    } else {
+                        0.0
+                    })
+                    * (p.height
+                        - header
+                        - if header > 0.0 {
+                            8.0 / (ATLAS_HEIGHT as f64)
+                        } else {
+                            0.0
+                        });
                 assert!(
                     (w * h / content - file_weight as f64 / parent_weight as f64).abs() < 1e-10
                 );
@@ -765,7 +775,7 @@ fn active_job_cancellation_leaves_owned_layout_unchanged() {
         assert_eq!(error.code, "CANCELLED");
     });
     let unchanged = old.frame(&c, "old").unwrap();
-    assert_eq!(unchanged.image_data_url, initial.image_data_url);
+    assert_eq!(unchanged.rgba, initial.rgba);
     assert_eq!(unchanged.file_count, 10000);
     assert_eq!(unchanged.rendered_block_count, 10000);
     assert_eq!(unchanged.weight_total, "10000");
@@ -774,23 +784,6 @@ fn active_job_cancellation_leaves_owned_layout_unchanged() {
 fn rect_tuple(r: &wiztree_diff_lib::types::TreemapRect) -> (f64, f64, f64, f64) {
     (r.x, r.y, r.width, r.height)
 }
-fn pixels(frame: &wiztree_diff_lib::types::FullTreemapData) -> Vec<u8> {
-    let png = base64::engine::general_purpose::STANDARD
-        .decode(
-            frame
-                .image_data_url
-                .strip_prefix("data:image/png;base64,")
-                .unwrap(),
-        )
-        .unwrap();
-    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
-        .read_info()
-        .unwrap();
-    let mut bytes = vec![0; reader.output_buffer_size()];
-    reader.next_frame(&mut bytes).unwrap();
-    bytes
-}
-
 #[test]
 fn real_rust_depth_smoke_preserves_all_leaf_areas_and_cancelling_descendant_markers() {
     let h = "文件名称,大小,分配\n";
@@ -891,7 +884,7 @@ fn real_rust_depth_smoke_preserves_all_leaf_areas_and_cancelling_descendant_mark
                 assert!(hit.collapsed);
                 assert_eq!(hit.status, Status::Modified);
                 assert_eq!(hit.value, "0");
-                let rgba = pixels(&delta);
+                let rgba = &delta.rgba;
                 for rgb in [[35, 148, 107], [218, 83, 97], [225, 183, 80]] {
                     assert!(rgba.chunks_exact(4).any(|p| p[..3] == rgb));
                 }
@@ -933,9 +926,9 @@ fn unchanged_self_comparison_has_no_delta_blocks_or_hits_at_any_depth() {
             assert_eq!(delta.weight_total, "0");
             assert_eq!(delta.net_delta, "0");
             assert!(delta.labels.is_empty());
-            let rgba = pixels(&delta);
+            let rgba = &delta.rgba;
             assert!(rgba.chunks_exact(4).all(|p| p == &rgba[..4]));
-            assert_ne!(before.image_data_url, delta.image_data_url);
+            assert_ne!(before.rgba, delta.rgba);
             let r = request_bounds(&c, metric, ChartMode::Before, &id, depth)
                 .unwrap()
                 .unwrap();
@@ -1103,7 +1096,7 @@ fn switching_modes_keeps_every_subpixel_hit_and_published_frames_read_only() {
                 .unwrap()
                 .unwrap();
             assert!(b.width > 0.0 && b.height > 0.0);
-            assert!(b.width * 4096.0 < 1.0 || b.height * 1024.0 < 1.0);
+            assert!(b.width * (ATLAS_WIDTH as f64) < 1.0 || b.height * (ATLAS_HEIGHT as f64) < 1.0);
             let d = request_bounds(&c, metric, ChartMode::Delta, &id, 0)
                 .unwrap()
                 .unwrap();
@@ -1126,8 +1119,8 @@ fn switching_modes_keeps_every_subpixel_hit_and_published_frames_read_only() {
         assert_eq!(
             request_frame(&c, metric, ChartMode::Before, 0)
                 .unwrap()
-                .image_data_url,
-            before_frame.image_data_url
+                .rgba,
+            before_frame.rgba
         );
     }
 }
@@ -1153,8 +1146,8 @@ fn revisiting_depths_preserves_exact_frames_and_mode_bounds() {
         );
         assert_eq!(d.rendered_block_count, 0);
         assert!(d.labels.is_empty());
-        assert_ne!(b.image_data_url, d.image_data_url);
-        assert_eq!(b.image_data_url, a.image_data_url);
+        assert_ne!(b.rgba, d.rgba);
+        assert_eq!(b.rgba, a.rgba);
         let bounds = request_bounds(&c, Metric::Size, ChartMode::Before, &id, depth)
             .unwrap()
             .unwrap();
@@ -1257,15 +1250,30 @@ fn unchanged_nested_files_reposition_correctly_when_ancestor_area_and_headers_ch
                 .iter()
                 .find(|l| l.node_id == sub && l.kind == NodeKind::Directory)
                 .map_or(0.0, |l| l.height);
-            let old_x = old_parent.x + if old_header > 0.0 { 8.0 / 4096.0 } else { 0.0 };
+            let old_x = old_parent.x
+                + if old_header > 0.0 {
+                    8.0 / (ATLAS_WIDTH as f64)
+                } else {
+                    0.0
+                };
             let old_y = old_parent.y + old_header;
-            let old_w = old_parent.width - if old_header > 0.0 { 16.0 / 4096.0 } else { 0.0 };
-            let old_h =
-                old_parent.height - old_header - if old_header > 0.0 { 8.0 / 1024.0 } else { 0.0 };
-            let new_x = new_parent.x + 8.0 / 4096.0;
+            let old_w = old_parent.width
+                - if old_header > 0.0 {
+                    16.0 / (ATLAS_WIDTH as f64)
+                } else {
+                    0.0
+                };
+            let old_h = old_parent.height
+                - old_header
+                - if old_header > 0.0 {
+                    8.0 / (ATLAS_HEIGHT as f64)
+                } else {
+                    0.0
+                };
+            let new_x = new_parent.x + 8.0 / (ATLAS_WIDTH as f64);
             let new_y = new_parent.y + title.height;
-            let new_w = new_parent.width - 16.0 / 4096.0;
-            let new_h = new_parent.height - title.height - 8.0 / 1024.0;
+            let new_w = new_parent.width - 16.0 / (ATLAS_WIDTH as f64);
+            let new_h = new_parent.height - title.height - 8.0 / (ATLAS_HEIGHT as f64);
             for (old_fraction, new_fraction) in [
                 ((previous.x - old_x) / old_w, (rect.x - new_x) / new_w),
                 ((previous.y - old_y) / old_h, (rect.y - new_y) / new_h),
@@ -1504,10 +1512,7 @@ fn independently_requested_layouts_are_read_only_and_bound_to_comparison() {
         id
     );
     assert_eq!(layout.memory_bytes(), memory);
-    assert_eq!(
-        layout.frame(&c, "layout-B").unwrap().image_data_url,
-        original.image_data_url
-    );
+    assert_eq!(layout.frame(&c, "layout-B").unwrap().rgba, original.rgba);
     assert!(c.layouts.borrow().is_empty());
     let names = std::fs::read_dir(dir.path())
         .unwrap()
@@ -1539,7 +1544,10 @@ fn hit_test_reports_node_has_changes_even_when_directory_files_are_unchanged() {
         C:\\root\\meta_changed\\same.txt,100,100\n\
         C:\\root\\fully_unchanged\\,200,200\n\
         C:\\root\\fully_unchanged\\still.txt,200,200\n";
-    let after = before.replace("C:\\root\\meta_changed\\,100,100", "C:\\root\\meta_changed\\,150,150");
+    let after = before.replace(
+        "C:\\root\\meta_changed\\,100,100",
+        "C:\\root\\meta_changed\\,150,150",
+    );
     let (_dir, c) = build(before, &after);
     let frame = request_frame(&c, Metric::Size, ChartMode::After, 0).unwrap();
 

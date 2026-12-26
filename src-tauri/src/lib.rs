@@ -6,6 +6,7 @@ pub mod file_extensions;
 pub mod global_treemap;
 pub mod import;
 pub mod store;
+pub mod runtime;
 pub mod system_icons;
 pub mod types;
 #[cfg(feature = "legacy")]

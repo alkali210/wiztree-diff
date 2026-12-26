@@ -289,6 +289,9 @@ pub struct TreemapLabel {
 pub struct FullTreemapData {
     pub layout_id: String,
     pub comparison_id: String,
+    #[serde(skip)]
+    pub rgba: Vec<u8>,
+    #[cfg(feature = "legacy")]
     pub image_data_url: String,
     pub atlas_width: u32,
     pub atlas_height: u32,
