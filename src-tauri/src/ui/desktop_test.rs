@@ -147,14 +147,37 @@ impl Desktop {
             .unwrap();
         pause(cx, 60).await;
         self.click(cx, x + 300., y + 112.);
-        pause(cx, 500).await;
+        for _ in 0..100 {
+            pause(cx, 50).await;
+            if self
+                .0
+                .update(cx, |s, _, _| s.chart.visible().is_some())
+                .unwrap()
+            {
+                break;
+            }
+        }
         self.shot(cx, "compare");
         let id = self
             .0
             .update(cx, |s, _, _| {
                 assert!(s.summary.is_some(), "{:?}", s.notice);
                 assert!(s.confirmed);
+                let frame = s.chart.visible().expect("displayed");
+                assert_eq!(frame.data.weight_total, "50");
                 s.id().to_owned()
+            })
+            .unwrap();
+        self.click(cx, 300., 470.);
+        pause(cx, 100).await;
+        self.shot(cx, "hover");
+        self.0
+            .update(cx, |s, _, cx| {
+                assert!(s.selected.is_some());
+                let layout = s.chart.visible().unwrap().data.layout_id.clone();
+                s.set_map(false, cx);
+                s.set_map(true, cx);
+                assert_eq!(s.chart.visible().unwrap().data.layout_id, layout);
             })
             .unwrap();
         self.0

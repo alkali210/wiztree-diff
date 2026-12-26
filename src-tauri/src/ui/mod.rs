@@ -2,6 +2,8 @@
 mod desktop_test;
 mod format;
 mod import;
+mod layout;
+mod map;
 mod style;
 
 use self::{format::*, style::*};
@@ -22,6 +24,9 @@ pub struct Workspace {
     confirmed: bool,
     metric: Metric,
     mode: ChartMode,
+    chart: map::Chart,
+    panels: layout::Panels,
+    selected: Option<String>,
     show_tree: bool,
     show_map: bool,
     show_side: bool,
@@ -43,6 +48,9 @@ impl Workspace {
             confirmed: false,
             metric: Metric::Size,
             mode: ChartMode::Delta,
+            chart: map::Chart::new(),
+            panels: Default::default(),
+            selected: None,
             show_tree: false,
             show_map: true,
             show_side: true,
@@ -54,10 +62,14 @@ impl Workspace {
         self.show_tree = !self.show_map;
         self.confirmed = summary.warnings.is_empty();
         self.roots = None;
+        self.selected = None;
+        self.chart.depth = 0;
+        self.chart.input = "0".into();
         self.summary = Some(summary);
         self.refresh(cx);
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_map(cx);
         cx.notify()
     }
     fn id(&self) -> &str {
@@ -199,20 +211,24 @@ impl Workspace {
                 ),
         )
     }
-    fn work(&self, s: &ComparisonSummary, cx: &Context<Self>) -> Div {
+    fn reveal(&mut self, id: String, _expand: bool, _changes: bool, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        cx.notify()
+    }
+    fn breadcrumb(&self, _: &Context<Self>) -> Div {
+        row().flex_1().min_w_0().child(label("工作区", SUB))
+    }
+    fn tree_panel(&self, cx: &Context<Self>) -> Div {
+        col().h_full().child(
+            button("open-map", "展开占用图")
+                .on_click(cx.listener(|this, _, _, cx| this.set_map(true, cx))),
+        )
+    }
+    fn inspector(&self, s: &ComparisonSummary, cx: &Context<Self>) -> Div {
         col()
-            .flex_1()
-            .p_5()
-            .gap_3()
+            .h_full()
+            .bg(rgb(PANEL))
             .child(self.root_buttons(s, cx))
-            .child(label(
-                format!(
-                    "{} → {}",
-                    bytes(total(self.metric, &s.before)),
-                    bytes(total(self.metric, &s.after))
-                ),
-                TEXT,
-            ))
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         match e.keystroke.key.as_str() {
@@ -224,6 +240,7 @@ impl Workspace {
                 }
             }
             "escape" => {
+                self.cancel_drag();
                 self.roots = None;
                 self.notice = None;
                 cx.notify()
@@ -235,7 +252,11 @@ impl Workspace {
 }
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.chart.reap(w);
         let mut root = col()
+            .on_mouse_move(cx.listener(Self::dragging))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::stop_drag))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::stop_drag))
             .size_full()
             .overflow_hidden()
             .bg(rgb(BASE))
@@ -288,7 +309,7 @@ impl Render for Workspace {
             } else if !self.confirmed {
                 self.scope_warning(s, cx)
             } else {
-                self.work(s, cx)
+                self.work(s, w, cx)
             })
         } else {
             root.child(self.empty(cx))

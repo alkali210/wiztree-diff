@@ -874,7 +874,7 @@ impl TreemapLayout {
     fn paint(&self, c: &Comparison, control: &JobControl, pixels: &mut [u8]) -> Result<()> {
         let mut ticks = 0u64;
         for p in pixels.chunks_exact_mut(4) {
-            p.copy_from_slice(&[52, 55, 59, 255]);
+            p.copy_from_slice(&[36, 41, 55, 255]);
         }
         for item in self.items.iter().copied() {
             control.check()?;
@@ -892,6 +892,10 @@ impl TreemapLayout {
                 ""
             } else {
                 c.extension(item.node)
+            });
+            // Keep the hue shared with the extension swatch. Muted tiles leave room for labels.
+            let color = std::array::from_fn::<_, 3, _>(|i| {
+                ([24., 29., 43.][i] + color[i] as f64 * 0.36) as u8
             });
             let x0 = x.floor().max(0.0) as u32;
             let y0 = y.floor().max(0.0) as u32;
@@ -912,7 +916,7 @@ impl TreemapLayout {
                     let coverage = (cx * cy).clamp(0.0, 1.0);
                     let u = ((px as f64 + 0.5 - x) / w).clamp(0.0, 1.0);
                     let z = ((py as f64 + 0.5 - y) / h).clamp(0.0, 1.0);
-                    let cushion = 0.74 + 0.26 * (4.0 * u * (1.0 - u) * 4.0 * z * (1.0 - z)).sqrt();
+                    let cushion = 0.90 + 0.10 * (4.0 * u * (1.0 - u) * 4.0 * z * (1.0 - z)).sqrt();
                     let edge = if w > 5.0
                         && h > 5.0
                         && (px == x0 || py == y0 || px + 1 == x1 || py + 1 == y1)
@@ -1018,7 +1022,7 @@ fn mark(pixels: &mut [u8], r: BoxRect, marks: u8) {
     ] {
         if marks & bit != 0 {
             border(pixels, x, y, ex, ey, inset, color, dashed);
-            inset += 8;
+            inset += 5;
         }
     }
 }
@@ -1041,9 +1045,9 @@ fn border(
     let y = y + inset;
     let ex = ex - inset;
     let ey = ey - inset;
-    // Six atlas pixels survive the normal ~4x downscale. Small tiles
+    // Use a thin edge at the workspace scale. Small tiles
     // retain most extension fill beneath change-direction and status markers.
-    let thickness = 6.min(((ex - x).min(ey - y) / 6).max(1));
+    let thickness = 3.min(((ex - x).min(ey - y) / 6).max(1));
     for layer in 0..thickness {
         for px in x..ex {
             if !dashed || (px - x) / 16 % 2 == 0 {
