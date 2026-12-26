@@ -635,6 +635,7 @@ impl Workspace {
                             .min_w_0()
                             .flex_1()
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .track_scroll(&self.info.scroll)
                             .text_size(px(12.))
                             .p_3()

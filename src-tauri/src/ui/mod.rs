@@ -235,6 +235,7 @@ impl Workspace {
                             .min_w_0()
                             .track_scroll(&self.root_scroll)
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .flex_1()
                             .children(page.rows.iter().enumerate().map(|(i, r)| {
                                 row()

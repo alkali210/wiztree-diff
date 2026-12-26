@@ -326,7 +326,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| this.set_map(true, cx))),
                 )
             });
-        let list = uniform_list(
+        let mut list = uniform_list(
             "children",
             self.tree.lines.len(),
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
@@ -350,12 +350,14 @@ impl Workspace {
         .flex_1()
         .w_full()
         .min_h_0();
+        list.style().restrict_scroll_to_axis = Some(true);
         let body = col()
             .id("tree-viewport")
             .min_w_0()
             .h_full()
             .flex_1()
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.tree.horizontal)
             .track_focus(&self.tree_focus)
             .role(Role::Tree)

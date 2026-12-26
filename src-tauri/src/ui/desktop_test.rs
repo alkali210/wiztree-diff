@@ -338,6 +338,7 @@ impl Desktop {
         self.click(cx, 14., 220.);
         self.wait_for(cx, "first tree page", |s| s.tree.lines.len() >= 202)
             .await;
+        self.tree_scrolling(cx).await;
         self.click(cx, width - 280., 352.);
         self.click(cx, 500., 280.);
         self.wait_for(cx, "selected nested block", |s| {
@@ -363,6 +364,56 @@ impl Desktop {
                 assert_eq!(s.chart.visible().unwrap().data.layout_id, layout)
             })
             .unwrap();
+    }
+
+    async fn tree_scrolling(&self, cx: &mut AsyncApp) {
+        use gpui::{
+            ScrollDelta::{Lines, Pixels},
+            ScrollEvent,
+            TouchPhase::{Ended, Moved, Started},
+        };
+        let (columns, rows) = cx.update(|cx| {
+            let tree = &self.0.read(cx).unwrap().tree;
+            (tree.horizontal.clone(), tree.scroll.0.borrow().base_handle.clone())
+        });
+        let offset = || point(columns.offset().x, rows.offset().y);
+        let mut scroll = |delta, touch_phase| {
+            self.input(cx, PlatformInput::Scroll(ScrollEvent {
+                position: point(px(100.), px(300.)),
+                delta,
+                touch_phase,
+                ..Default::default()
+            }));
+            offset()
+        };
+        let start = offset();
+        let down = scroll(Lines(point(0., -3.)), Moved);
+        assert!(down.y < start.y);
+        assert_eq!(down.x, start.x, "vertical wheel moved columns");
+        let right = scroll(Lines(point(-3., 0.)), Moved);
+        assert!(right.x < down.x);
+        assert_eq!(right.y, down.y, "horizontal wheel moved rows");
+
+        // Windows precision touchpads send pixel deltas with small off-axis drift.
+        scroll(Pixels(point(px(-20.), px(-1.))), Started);
+        let across = scroll(Pixels(point(px(-4.5), px(0.))), Moved);
+        assert_eq!(across, right - point(px(24.5), px(0.)));
+        scroll(Pixels(point(px(0.), px(0.))), Ended);
+        scroll(Pixels(point(px(-1.), px(-16.))), Started);
+        let back = scroll(Pixels(point(px(0.), px(4.5))), Moved);
+        assert_eq!(back, across - point(px(0.), px(11.5)));
+        scroll(Pixels(point(px(0.), px(0.))), Ended);
+
+        scroll(Lines(point(0., 20.)), Moved);
+        self.wait_for(cx, "top of tree", |_| rows.offset().y == px(0.)).await;
+        assert_eq!(columns.offset().x, across.x, "wheel at top moved columns");
+        self.input(cx, PlatformInput::Scroll(ScrollEvent {
+            position: point(px(100.), px(300.)),
+            delta: Lines(point(20., 0.)),
+            touch_phase: Moved,
+            ..Default::default()
+        }));
+        self.wait_for(cx, "first column", |_| offset() == start).await;
     }
 
     async fn themes(&self, cx: &mut AsyncApp, width: f32) {
