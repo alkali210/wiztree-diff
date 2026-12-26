@@ -8579,6 +8579,7 @@ dependencies = [
  "hashbrown 0.15.5",
  "image",
  "png 0.17.16",
+ "rfd",
  "serde",
  "serde_json",
  "tauri",

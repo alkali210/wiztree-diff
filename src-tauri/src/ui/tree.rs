@@ -94,12 +94,17 @@ impl Workspace {
         }
         cx.stop_propagation()
     }
-    fn heading(&self, cx: &Context<Self>) -> Div {
+    fn heading(&self, name_width: f32, cx: &Context<Self>) -> Div {
         row()
             .h(px(31.))
             .flex_none()
             .bg(rgb(PANEL))
             .children(COLS.map(|(by, width)| {
+                let width = if by == ChildSortBy::Name {
+                    name_width
+                } else {
+                    width
+                };
                 let active = self.tree.sort.by == by;
                 let mut title = column_name(by, self.metric);
                 if active {
@@ -119,7 +124,7 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, _, cx| this.sort(by, cx)))
             }))
     }
-    fn tree_line(&self, i: usize, cx: &Context<Self>) -> Stateful<Div> {
+    fn tree_line(&self, i: usize, name_width: f32, cx: &Context<Self>) -> Stateful<Div> {
         let base = row()
             .id(("line", i))
             .h(px(28.))
@@ -187,8 +192,8 @@ impl Workspace {
                     }))
             });
         let name = row()
-            .w(px(COLS[0].1))
-            .pl(px(4. + (depth.min(11) * 12) as f32))
+            .w(px(name_width))
+            .pl(px(4. + (depth as f32 * 12.).min(name_width - 110.)))
             .pr_1()
             .gap_1()
             .child(arrow)
@@ -265,8 +270,10 @@ impl Workspace {
                 .map(|(j, v)| label(v, SUB).w(px(COLS[j + 4].1)).truncate().px_2()),
         )
     }
-    pub(super) fn tree_panel(&self, cx: &Context<Self>) -> Div {
-        let width: f32 = COLS.iter().map(|(_, w)| w).sum();
+    pub(super) fn tree_panel(&self, viewport: f32, cx: &Context<Self>) -> Div {
+        // Keep the change column visible next to names, including at minimum width.
+        let name_width = (viewport - COLS[1].1 - 8.).clamp(180., COLS[0].1);
+        let width = name_width + COLS[1..].iter().map(|(_, w)| w).sum::<f32>();
         let controls = row()
             .h(px(38.))
             .flex_none()
@@ -296,7 +303,7 @@ impl Workspace {
         let list = uniform_list(
             "children",
             self.tree.lines.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 let keys = range
                     .clone()
                     .filter_map(|i| {
@@ -308,7 +315,9 @@ impl Workspace {
                     })
                     .collect();
                 this.request_icons(keys, cx);
-                range.map(|i| this.tree_line(i, cx)).collect::<Vec<_>>()
+                range
+                    .map(|i| this.tree_line(i, name_width, cx))
+                    .collect::<Vec<_>>()
             }),
         )
         .track_scroll(&self.tree.scroll)
@@ -331,7 +340,7 @@ impl Workspace {
                     .w(px(width))
                     .min_w_full()
                     .h_full()
-                    .child(self.heading(cx))
+                    .child(self.heading(name_width, cx))
                     .child(list),
             );
         col()

@@ -309,15 +309,15 @@ impl Workspace {
     }
 
     pub(super) fn work(&self, s: &ComparisonSummary, w: &Window, cx: &Context<Self>) -> Div {
-        let (left, right) = self.panels.widths(
-            w.viewport_size().width.into(),
-            self.show_tree,
-            self.show_map,
-            self.show_side,
-        );
+        let width = f32::from(w.viewport_size().width);
+        let (left, right) =
+            self.panels
+                .widths(width, self.show_tree, self.show_map, self.show_side);
+        let main_width = width - right - if self.show_side { 6. } else { 0. };
         let mut body = row().flex_1().min_h_0().overflow_hidden();
         if self.show_tree {
-            body = body.child(self.tree_panel(cx).map(|d| {
+            let tree_width = if self.show_map { left } else { main_width };
+            body = body.child(self.tree_panel(tree_width, cx).map(|d| {
                 if self.show_map {
                     d.w(px(left))
                 } else {
@@ -329,7 +329,8 @@ impl Workspace {
             }
         }
         if self.show_map {
-            body = body.child(self.map_panel(cx))
+            let map_width = main_width - left - if self.show_tree { 6. } else { 0. };
+            body = body.child(self.map_panel(map_width, cx))
         }
         if self.show_side {
             body = body
@@ -371,5 +372,31 @@ impl Workspace {
             .child(self.toolbar(cx))
             .child(body)
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Panels;
+
+    #[test]
+    fn side_panels_keep_proportions_across_resize_and_visibility_changes() {
+        let p = Panels {
+            tree_ratio: Some(0.3),
+            side_ratio: Some(0.25),
+            drag: None,
+        };
+        assert_eq!(p.widths(1200., true, true, true), (360., 300.));
+        assert_eq!(p.widths(1200., false, true, true), (0., 300.));
+        assert_eq!(p.widths(1200., true, true, false), (360., 0.));
+        let (left, right) = p.widths(1600., true, true, true);
+        assert!((left - 480.).abs() < 0.01 && (right - 400.).abs() < 0.01);
+        let p = Panels {
+            tree_ratio: Some(1.),
+            side_ratio: Some(1.),
+            drag: None,
+        };
+        let (left, right) = p.widths(1000., true, true, true);
+        assert!(left >= 300. && right >= 260. && left + right + 12. <= 680.);
     }
 }

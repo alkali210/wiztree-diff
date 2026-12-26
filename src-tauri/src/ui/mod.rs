@@ -18,6 +18,10 @@ use std::{path::PathBuf, sync::Arc};
 use wiztree_diff_lib::{runtime::AppState, types::*};
 
 const DEFER_ROWS: u64 = 1_000_000;
+fn defer_treemap(before: u64, after: u64) -> bool {
+    before.saturating_add(after) >= DEFER_ROWS
+}
+
 pub struct Workspace {
     service: AppState,
     info: inspector::Inspector,
@@ -51,6 +55,9 @@ impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // Switching panels can remove the focused button. Keep Tab and Escape usable.
+        cx.on_focus_lost(window, |this, w, cx| this.focus.focus(w, cx))
+            .detach();
         Self {
             service: AppState::new(),
             info: Default::default(),
@@ -82,8 +89,9 @@ impl Workspace {
         }
     }
     fn publish(&mut self, summary: ComparisonSummary, cx: &mut Context<Self>) {
-        self.show_map = summary.before.rows.saturating_add(summary.after.rows) < DEFER_ROWS;
+        self.show_map = !defer_treemap(summary.before.rows, summary.after.rows);
         self.show_tree = !self.show_map;
+        self.show_side = true;
         self.confirmed = summary.warnings.is_empty();
         self.roots = None;
         self.info.reset();
@@ -354,5 +362,18 @@ impl Render for Workspace {
         } else {
             root.child(self.empty(cx))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::defer_treemap;
+
+    #[test]
+    fn defer_at_combined_row_threshold() {
+        assert!(!defer_treemap(500_000, 499_999));
+        assert!(defer_treemap(500_000, 500_000));
+        assert!(defer_treemap(1_000_000, 0));
+        assert!(defer_treemap(1, u64::MAX));
     }
 }

@@ -278,7 +278,7 @@ impl Workspace {
                     .absolute()
                     .left(x)
                     .top(y)
-                    .w(px(316.))
+                    .w(px(316.).min(b.size.width - px(6.)))
                     .p_2()
                     .rounded(px(4.))
                     .bg(rgb(BACK))
@@ -304,7 +304,7 @@ impl Workspace {
         }
         plot
     }
-    pub(super) fn map_panel(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn map_panel(&self, width: f32, cx: &Context<Self>) -> Div {
         let mut panel = col()
             .flex_1()
             .min_w_0()
@@ -338,20 +338,9 @@ impl Workspace {
         };
         let d = &frame.data;
         let delta = self.mode == ChartMode::Delta;
-        let header = row()
-            .id("map-info")
-            .gap_3()
-            .h(px(38.))
-            .flex_none()
-            .text_size(px(12.))
-            .overflow_hidden()
-            .tooltip(tip(format!(
-                "{} 个文件  ·  {} 个图块  ·  新增 {} 个文件\n{}",
-                count(d.file_count),
-                count(d.rendered_block_count),
-                count(d.added_file_count),
-                d.warnings.join("\n")
-            )))
+        let compact = delta && width < 520.;
+        let heading = row()
+            .gap_2()
             .child(label(
                 if delta {
                     "绝对变化"
@@ -361,27 +350,57 @@ impl Workspace {
                 MUTED,
             ))
             .child(number(amount(&d.weight_total), TEXT))
-            .when(delta, |h| {
-                h.child(number(format!("+{}", amount(&d.positive_total)), GAIN))
-                    .child(number(format!("−{}", amount(&d.negative_total)), LOSS))
-                    .child(label("净值", MUTED))
-                    .child(number(
-                        signed(value(&d.net_delta)),
-                        color(value(&d.net_delta)),
-                    ))
-            })
-            .child(div().flex_1())
-            .child(
-                label(
-                    if self.metric == Metric::Allocated {
-                        "按路径分配 · 不去重"
-                    } else {
-                        "全部文件"
-                    },
-                    MUTED,
-                )
-                .truncate(),
-            );
+            .when(delta, |r| {
+                r.child(label("净值", MUTED)).child(number(
+                    signed(value(&d.net_delta)),
+                    color(value(&d.net_delta)),
+                ))
+            });
+        let breakdown = row().gap_2().when(delta, |r| {
+            r.child(number(format!("+{}", amount(&d.positive_total)), GAIN))
+                .child(number(format!("−{}", amount(&d.negative_total)), LOSS))
+        });
+        let scope = if self.metric == Metric::Allocated {
+            "按路径分配 · 不去重"
+        } else {
+            "全部文件"
+        };
+        let header = div()
+            .id("map-info")
+            .flex()
+            .flex_none()
+            .text_size(px(12.))
+            .overflow_hidden()
+            .tooltip(tip(format!(
+                "{} 个文件  ·  {} 个图块  ·  新增 {} 个文件\n{}\n{}",
+                count(d.file_count),
+                count(d.rendered_block_count),
+                count(d.added_file_count),
+                scope,
+                d.warnings.join("\n")
+            )))
+            .map(|h| {
+                if compact {
+                    h.flex_col()
+                        .justify_center()
+                        .h(px(52.))
+                        .child(heading)
+                        .child(
+                            breakdown
+                                .child(div().flex_1())
+                                .child(label(scope, MUTED).truncate()),
+                        )
+                } else {
+                    h.flex_row()
+                        .items_center()
+                        .gap_3()
+                        .h(px(38.))
+                        .child(heading)
+                        .child(breakdown)
+                        .child(div().flex_1())
+                        .child(label(scope, MUTED).truncate())
+                }
+            });
         panel = panel.child(header);
         panel.child(div().flex_1().min_h_0().child(self.plot(frame.clone(), cx)))
     }
@@ -411,7 +430,7 @@ fn paint_label(bounds: Bounds<Pixels>, item: &TreemapLabel, w: &mut Window, cx: 
         let run = style.to_run(s.len());
         w.text_system().shape_line(s.into(), px(12.), &[run], None)
     };
-    let name = shape(item.name.replace(['\n', '\r'], " "), TEXT, &mut style);
+    let mut name = shape(item.name.replace(['\n', '\r'], " "), TEXT, &mut style);
     let value = shape(amount(&item.weight), SUB, &mut style);
     let x = rect.origin.x + px(6.);
     let y = rect.origin.y
@@ -427,6 +446,14 @@ fn paint_label(bounds: Bounds<Pixels>, item: &TreemapLabel, w: &mut Window, cx: 
     } else {
         available
     };
+    if name.width() > name_width {
+        let suffix = shape("…".into(), TEXT, &mut style);
+        let end = name.index_for_x(name_width - suffix.width()).unwrap_or(0);
+        let Some(prefix) = name.text.get(..end).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        name = shape(format!("{prefix}…"), TEXT, &mut style);
+    }
     if directory {
         let [r, g, b] = extension_color(&item.name);
         w.paint_quad(fill(
@@ -450,4 +477,33 @@ fn paint_label(bounds: Bounds<Pixels>, item: &TreemapLabel, w: &mut Window, cx: 
         return;
     };
     let _ = value.paint(value_pos, px(18.), TextAlign::Left, None, w, cx);
+}
+
+#[cfg(test)]
+impl Chart {
+    pub(super) fn hovered(&self) -> bool {
+        self.hover.is_some()
+    }
+    pub(super) fn idle(&self) -> bool {
+        self.pending.is_none()
+            && self.view.is_none()
+            && self.next.is_none()
+            && self.current.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{point, project, px, relative_point, size, Bounds};
+
+    #[test]
+    fn scaled_plot_hit_testing_excludes_outside_and_far_edges() {
+        let plot = Bounds::new(point(px(73.), px(91.)), size(px(640.), px(330.)));
+        assert_eq!(relative_point(plot.origin, plot), Some((0., 0.)));
+        let b = project(plot, 0.75, 0.25, 0.25, 0.75);
+        assert_eq!(relative_point(b.origin, plot), Some((0.75, 0.25)));
+        assert_eq!(relative_point(b.bottom_right(), plot), None);
+        assert_eq!(relative_point(point(px(72.), px(100.)), plot), None);
+        assert_eq!(relative_point(plot.origin, Bounds::default()), None);
+    }
 }

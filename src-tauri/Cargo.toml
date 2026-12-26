@@ -6,7 +6,7 @@ default-run = "wiztree-diff"
 [features]
 default = ["legacy"]
 legacy = ["dep:tauri-build", "dep:tauri", "dep:tauri-plugin-dialog"]
-native = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:winresource"]
+native = ["dep:rfd", "dep:gpui", "dep:gpui_platform", "dep:image", "dep:winresource"]
 desktop-test = ["native", "gpui_platform/test-support"]
 [[bin]]
 name = "wiztree-diff"
@@ -25,6 +25,7 @@ winresource = { version = "0.1", optional = true }
 [dependencies]
 tauri = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
+rfd = { version = "0.16", default-features = false, optional = true }
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"], optional = true }
 gpui_platform = { version = "=0.3.0", default-features = false, optional = true }
 image = { version = "0.25", default-features = false, optional = true }

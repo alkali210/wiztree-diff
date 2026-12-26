@@ -568,3 +568,13 @@ impl Workspace {
             )
     }
 }
+
+#[cfg(test)]
+impl Inspector {
+    pub(super) fn category_count(&self) -> Option<usize> {
+        self.category.as_ref().map(|c| c.items.len())
+    }
+    pub(super) fn extension_page_size(&self) -> Option<usize> {
+        self.extensions.as_ref().map(|p| p.rows.len())
+    }
+}

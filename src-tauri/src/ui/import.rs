@@ -9,7 +9,7 @@ fn valid_csv(path: &Path) -> bool {
 
 impl Workspace {
     fn accept(&mut self, side: usize, files: &[PathBuf], cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.job.is_some() || self.picking {
             return;
         }
         match files {
@@ -21,25 +21,22 @@ impl Workspace {
         }
         cx.notify()
     }
-    fn choose(&mut self, side: usize, cx: &mut Context<Self>) {
+    fn choose(&mut self, side: usize, w: &Window, cx: &mut Context<Self>) {
         if self.job.is_some() || self.picking {
             return;
         }
         self.picking = true;
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("选择 CSV".into()),
-        });
+        let prompt = rfd::AsyncFileDialog::new()
+            .set_parent(w)
+            .set_title(["选择之前 CSV", "选择之后 CSV"][side])
+            .add_filter("WizTree CSV", &["csv"])
+            .pick_file();
         cx.spawn(async move |this, cx| {
             let result = prompt.await;
             let _ = this.update(cx, |this, cx| {
                 this.picking = false;
-                match result {
-                    Ok(Ok(Some(files))) => this.accept(side, &files, cx),
-                    Ok(Ok(None)) => {}
-                    _ => this.notice = Some("无法打开文件对话框，请拖入 CSV。".into()),
+                if let Some(file) = result {
+                    this.accept(side, &[file.path().to_owned()], cx);
                 }
                 cx.notify();
             });
@@ -177,7 +174,7 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(move |s| s.border_color(rgb(accent)).bg(rgb(HOVER)))
                     .focus_visible(|s| s.border_color(rgb(GOLD)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose(i, cx)))
+                    .on_click(cx.listener(move |this, _, w, cx| this.choose(i, w, cx)))
                     .drag_over::<ExternalPaths>(|s, _, _, _| {
                         s.bg(rgb(0x4c4237)).border_color(rgb(GOLD))
                     })

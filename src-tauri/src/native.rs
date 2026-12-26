@@ -6,6 +6,7 @@ fn options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(1000.), px(700.))),
+        app_id: Some("com.wiztreediff.desktop".into()),
         titlebar: Some(TitlebarOptions {
             title: Some("WizTree Diff".into()),
             appears_transparent: true,
