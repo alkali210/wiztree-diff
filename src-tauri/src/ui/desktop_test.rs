@@ -128,7 +128,7 @@ impl Desktop {
         pause(cx, 100).await;
         self.click(cx, width - 264., 402.);
         self.wait_for(cx, "exported roots", |s| {
-            s.roots.as_ref().is_some_and(|(_, p, _)| p.total_roots == 1)
+            s.roots.as_ref().is_some_and(|(_, p)| p.total_roots == 1)
         })
         .await;
         self.shot(cx, "roots");
@@ -174,7 +174,7 @@ impl Desktop {
         self.wait_for(cx, "before allocated", |s| {
             s.chart
                 .visible()
-                .is_some_and(|f| f.data.weight_total == "155")
+                .is_some_and(|f| f.data.weight_total == 155)
         })
         .await;
         self.click(cx, width - 188., 113.);
@@ -207,7 +207,7 @@ impl Desktop {
         self.wait_for(cx, "reopened latest view", |s| {
             s.chart
                 .visible()
-                .is_some_and(|f| f.data.weight_total == "50" && f.data.max_depth == 1)
+                .is_some_and(|f| f.data.weight_total == 50 && f.data.max_depth == 1)
         })
         .await;
     }
@@ -238,30 +238,32 @@ impl Desktop {
             .update(cx, |s, _, cx| {
                 assert!(s.chart.idle());
                 assert!(s.summary.as_ref().unwrap().order_warning.is_some());
-                s.open_roots(super::SnapshotSide::Before, vec![None], cx);
+                s.open_roots(super::SnapshotSide::Before, None, cx);
             })
             .unwrap();
         self.wait_for(cx, "first 200 roots", |s| {
-            s.roots
-                .as_ref()
-                .is_some_and(|(_, p, _)| p.rows.len() == 200)
+            s.roots.as_ref().is_some_and(|(_, p)| p.rows.len() == 200)
         })
         .await;
         self.click(cx, x * 2. - 115., 151.);
         self.wait_for(cx, "last roots", |s| {
             s.roots
                 .as_ref()
-                .is_some_and(|(_, p, _)| p.rows.len() == 5 && p.next_cursor.is_none())
+                .is_some_and(|(_, p)| p.rows.len() == 5 && p.next_cursor.is_none())
+        })
+        .await;
+        self.click(cx, x * 2. - 136., 151.);
+        self.wait_for(cx, "back to first roots", |s| {
+            s.roots
+                .as_ref()
+                .is_some_and(|(_, p)| p.rows.len() == 200 && p.previous_cursor.is_none())
         })
         .await;
         self.key(cx, "escape");
         pause(cx, 120).await;
         self.click(cx, x - 260., y + 154.);
         self.wait_for(cx, "user confirmation", |s| {
-            s.confirmed
-                && s.chart
-                    .visible()
-                    .is_some_and(|f| f.data.weight_total == "0")
+            s.confirmed && s.chart.visible().is_some_and(|f| f.data.weight_total == 0)
         })
         .await;
     }
@@ -330,6 +332,11 @@ impl Desktop {
         })
         .await;
         self.shot(cx, "last-page");
+        self.click(cx, width - 270., 421.);
+        self.wait_for(cx, "back to first extensions", |s| {
+            s.info.extension_page_size() == Some(200)
+        })
+        .await;
         self.click(cx, width - 110., 113.);
         self.wait_for(cx, "parallel tree", |s| {
             s.show_tree && !s.tree.lines.is_empty()
@@ -340,12 +347,10 @@ impl Desktop {
             .await;
         self.tree_scrolling(cx).await;
         self.click(cx, width - 280., 352.);
+        self.more_after_metric_change(cx, width).await;
         self.click(cx, 500., 280.);
         self.wait_for(cx, "selected nested block", |s| {
-            s.crumbs.len() == 3
-                && s.selected
-                    .as_ref()
-                    .is_some_and(|id| s.tree.index(id).is_some())
+            s.crumbs.len() == 3 && s.selected.is_some_and(|id| s.tree.index(id).is_some())
         })
         .await;
         self.themes(cx, width).await;
@@ -366,6 +371,49 @@ impl Desktop {
             .unwrap();
     }
 
+    async fn more_after_metric_change(&self, cx: &mut AsyncApp, width: f32) {
+        // A name-sorted branch can continue from its existing cursor when
+        // only the displayed byte metric changes.
+        self.click(cx, width - 308., 113.);
+        self.wait_for(cx, "allocated tree", |s| {
+            s.metric == super::Metric::Allocated
+        })
+        .await;
+        let rows = cx.update(|cx| {
+            self.0
+                .read(cx)
+                .unwrap()
+                .tree
+                .scroll
+                .0
+                .borrow()
+                .base_handle
+                .clone()
+        });
+        self.input(
+            cx,
+            PlatformInput::Scroll(gpui::ScrollEvent {
+                position: point(px(100.), px(300.)),
+                delta: gpui::ScrollDelta::Lines(point(0., -500.)),
+                ..Default::default()
+            }),
+        );
+        self.wait_for(cx, "load more at bottom", |_| {
+            rows.offset().y == -rows.max_offset().y
+        })
+        .await;
+        self.click(cx, 100., f32::from(rows.bounds().bottom()) - 14.);
+        self.wait_for(cx, "all direct children", |s| {
+            s.tree.lines.iter().filter_map(|l| l.node()).count() == 210
+        })
+        .await;
+        self.click(cx, width - 363., 113.);
+        self.wait_for(cx, "return to size", |s| {
+            s.metric == super::Metric::Size && s.chart.visible().is_some()
+        })
+        .await;
+    }
+
     async fn tree_scrolling(&self, cx: &mut AsyncApp) {
         use gpui::{
             ScrollDelta::{Lines, Pixels},
@@ -374,16 +422,22 @@ impl Desktop {
         };
         let (columns, rows) = cx.update(|cx| {
             let tree = &self.0.read(cx).unwrap().tree;
-            (tree.horizontal.clone(), tree.scroll.0.borrow().base_handle.clone())
+            (
+                tree.horizontal.clone(),
+                tree.scroll.0.borrow().base_handle.clone(),
+            )
         });
         let offset = || point(columns.offset().x, rows.offset().y);
         let mut scroll = |delta, touch_phase| {
-            self.input(cx, PlatformInput::Scroll(ScrollEvent {
-                position: point(px(100.), px(300.)),
-                delta,
-                touch_phase,
-                ..Default::default()
-            }));
+            self.input(
+                cx,
+                PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(100.), px(300.)),
+                    delta,
+                    touch_phase,
+                    ..Default::default()
+                }),
+            );
             offset()
         };
         let start = offset();
@@ -405,15 +459,20 @@ impl Desktop {
         scroll(Pixels(point(px(0.), px(0.))), Ended);
 
         scroll(Lines(point(0., 20.)), Moved);
-        self.wait_for(cx, "top of tree", |_| rows.offset().y == px(0.)).await;
+        self.wait_for(cx, "top of tree", |_| rows.offset().y == px(0.))
+            .await;
         assert_eq!(columns.offset().x, across.x, "wheel at top moved columns");
-        self.input(cx, PlatformInput::Scroll(ScrollEvent {
-            position: point(px(100.), px(300.)),
-            delta: Lines(point(20., 0.)),
-            touch_phase: Moved,
-            ..Default::default()
-        }));
-        self.wait_for(cx, "first column", |_| offset() == start).await;
+        self.input(
+            cx,
+            PlatformInput::Scroll(ScrollEvent {
+                position: point(px(100.), px(300.)),
+                delta: Lines(point(20., 0.)),
+                touch_phase: Moved,
+                ..Default::default()
+            }),
+        );
+        self.wait_for(cx, "first column", |_| offset() == start)
+            .await;
     }
 
     async fn themes(&self, cx: &mut AsyncApp, width: f32) {
@@ -424,7 +483,7 @@ impl Desktop {
                 assert_eq!(s.theme, Theme::Light);
                 (
                     s.chart.visible().unwrap().data.layout_id.clone(),
-                    s.selected.clone().unwrap(),
+                    s.selected.unwrap(),
                 )
             })
             .unwrap();
@@ -455,8 +514,8 @@ impl Desktop {
         self.0
             .update(cx, |s, _, _| {
                 assert_eq!(s.chart.visible().unwrap().data.layout_id, layout);
-                assert_eq!(s.selected.as_ref(), Some(&selected));
-                assert!(s.tree.index(&selected).is_some());
+                assert_eq!(s.selected, Some(selected));
+                assert!(s.tree.index(selected).is_some());
             })
             .unwrap();
     }
@@ -561,7 +620,7 @@ impl Desktop {
                 assert!(s.summary.is_some(), "{:?}", s.notice);
                 assert!(s.confirmed);
                 let frame = s.chart.visible().expect("displayed");
-                assert_eq!(frame.data.weight_total, "50");
+                assert_eq!(frame.data.weight_total, 50);
                 s.id().to_owned()
             })
             .unwrap();
@@ -590,17 +649,14 @@ impl Desktop {
             .unwrap();
         self.click(cx, x * 2. - 110., 113.);
         self.wait_for(cx, "tree reveal", |s| {
-            s.show_tree
-                && s.selected
-                    .as_ref()
-                    .is_some_and(|id| s.tree.index(id).is_some())
+            s.show_tree && s.selected.is_some_and(|id| s.tree.index(id).is_some())
         })
         .await;
         self.shot(cx, "tree");
         self.0
             .update(cx, |s, _, cx| {
-                let selected = s.selected.clone().unwrap();
-                assert!(s.tree.index(&selected).is_some(), "{:?}", s.tree.hint);
+                let selected = s.selected.unwrap();
+                assert!(s.tree.index(selected).is_some(), "{:?}", s.tree.hint);
                 s.sort(super::ChildSortBy::Delta, cx);
                 s.sort(super::ChildSortBy::Name, cx);
             })
@@ -608,7 +664,7 @@ impl Desktop {
         pause(cx, 250).await;
         self.0
             .update(cx, |s, _, cx| {
-                assert!(s.tree.index(s.selected.as_deref().unwrap()).is_some());
+                assert!(s.tree.index(s.selected.unwrap()).is_some());
                 s.set_map(false, cx);
             })
             .unwrap();
@@ -648,7 +704,7 @@ impl Desktop {
 fn desktop() {
     let result = Arc::new(AtomicBool::new(false));
     let done = result.clone();
-    gpui_platform::application().run(move |cx| {
+    crate::application().run(move |cx| {
         let task = cx.open_window(crate::options(cx), |window, cx| {
             cx.new(|cx| Workspace::new(window, cx))
         });

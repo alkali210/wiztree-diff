@@ -1,6 +1,6 @@
 use super::*;
 use std::{path::Path, time::Duration};
-use wiztree_diff_lib::runtime::new_id;
+use wiztree_diff_lib::{import::ImportPhase, runtime::new_id};
 
 fn valid_csv(path: &Path) -> bool {
     path.extension()
@@ -83,19 +83,16 @@ impl Workspace {
             }
         })
         .detach();
-        let worker = cx.background_executor().spawn(async move {
-            let status = service.run_import(id.clone(), control, &before, &after)?;
-            match status.state.as_str() {
-                "ready" => Ok(Some(service.comparison(&id)?.summary.clone())),
-                "cancelled" => Ok(None),
-                _ => Err(status
-                    .error
-                    .unwrap_or_else(|| ApiError::new("IMPORT", "导入失败"))),
-            }
-        });
+        let request_id = id.clone();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { service.run_import(id, control, &before, &after) });
         cx.spawn(async move |this, cx| {
             let result = worker.await;
             let _ = this.update(cx, |this, cx| {
+                if this.job.as_ref() != Some(&request_id) {
+                    return;
+                }
                 this.job = None;
                 this.cancelling = false;
                 match result {
@@ -262,15 +259,15 @@ impl Workspace {
     }
     pub(super) fn progress(&self) -> Option<Div> {
         let palette = self.palette;
-        let j = self.service.job(self.job.as_deref()?).ok()?;
-        let title = match j.phase.as_str() {
-            "before" => "读取之前 CSV",
-            "after" => "读取之后 CSV",
-            _ => "匹配路径并汇总",
+        let j = self.service.progress(self.job.as_deref()?).ok()?;
+        let title = match j.phase {
+            ImportPhase::Before => "读取之前 CSV",
+            ImportPhase::After => "读取之后 CSV",
+            ImportPhase::Finalizing => "匹配路径并汇总",
         };
-        let read = value(&j.bytes_read);
-        let total = value(&j.total_bytes);
-        let known = j.phase != "finalizing" && total > 0;
+        let read = i128::from(j.bytes_read);
+        let total = i128::from(j.total_bytes);
+        let known = j.phase != ImportPhase::Finalizing && total > 0;
         let pct = if known {
             (read * 100 / total).clamp(0, 100)
         } else {

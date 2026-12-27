@@ -1,7 +1,7 @@
 //! One requested, immutable treemap in memory. Geometry always retains full f64 precision.
 use crate::{
     import::JobControl,
-    store::{Comparison, FileAggregate, NodeId},
+    store::{Comparison, FileAggregate},
     types::*,
 };
 use std::collections::VecDeque;
@@ -595,21 +595,12 @@ impl TreemapLayout {
             + self
                 .labels
                 .iter()
-                .map(|l| {
-                    l.node_id.capacity()
-                        + l.name.capacity()
-                        + l.path.capacity()
-                        + l.weight.capacity()
-                })
+                .map(|l| l.name.capacity() + l.path.capacity())
                 .sum::<usize>()
     }
-    pub fn get_bounds(&self, c: &Comparison, node_id: &str) -> Result<Option<TreemapRect>> {
+    pub fn get_bounds(&self, c: &Comparison, mut node: NodeId) -> Result<Option<TreemapRect>> {
         c.check_id(&self.comparison_id)?;
-        let mut node = node_id
-            .strip_prefix('n')
-            .and_then(|n| n.parse::<NodeId>().ok())
-            .filter(|n| c.valid_node(*n))
-            .ok_or_else(|| ApiError::new("INVALID_NODE", "节点不存在或已过期"))?;
+        c.check_node(node)?;
         if matches!(self.mode, ChartMode::Delta) && values(c.aggregate(node), self.metric)[2] == 0 {
             return Ok(None);
         }
@@ -683,9 +674,9 @@ impl TreemapLayout {
         let is_directory = !item.own() && directory(c, item.node, self.mode);
         let weights = values(aggregate, self.metric);
         let value = if matches!(self.mode, ChartMode::Delta) {
-            (weights[1] as i128 - weights[0] as i128).to_string()
+            i128::from(weights[1]) - i128::from(weights[0])
         } else {
-            item.weight.to_string()
+            i128::from(item.weight)
         };
         let status = if is_directory {
             if aggregate.changes[2] > 0 {
@@ -700,14 +691,14 @@ impl TreemapLayout {
                 Status::Unchanged
             }
         } else {
-            c.node(item.node).status.clone()
+            c.node(item.node).status
         };
         Ok(Some(TreemapHit {
-            node_id: format!("n{}", item.node),
+            node_id: item.node,
             name: c.name(item.node).to_owned(),
             path: c.path(item.node, metadata_side),
             extension: c.extension(item.node).to_owned(),
-            weight: item.weight.to_string(),
+            weight: item.weight,
             value,
             status,
             has_changes: c.node(item.node).has_changes,
@@ -736,11 +727,6 @@ impl TreemapLayout {
         control.check()?;
         let aggregate = c.aggregate(0);
         let weights = values(aggregate, self.metric);
-        let positive = self.positive;
-        let negative = self.negative;
-        let exported = self.exported;
-        let labels = self.labels.clone();
-        let rendered = self.rendered;
         Ok(FullTreemapData {
             comparison_id: self.comparison_id.clone(),
             layout_id: layout_id.to_owned(),
@@ -749,15 +735,15 @@ impl TreemapLayout {
             atlas_height: ATLAS_HEIGHT,
             file_count: aggregate.files[side(self.mode)],
             visible_file_count: visible_counts(aggregate, self.metric)[side(self.mode)],
-            rendered_block_count: rendered,
+            rendered_block_count: self.rendered,
             max_depth: self.max_depth,
             added_file_count: aggregate.added,
-            weight_total: weights[side(self.mode)].to_string(),
-            positive_total: positive.to_string(),
-            negative_total: negative.to_string(),
-            net_delta: (weights[1] as i128 - weights[0] as i128).to_string(),
-            exported_total: exported.to_string(),
-            labels,
+            weight_total: weights[side(self.mode)],
+            positive_total: self.positive,
+            negative_total: self.negative,
+            net_delta: i128::from(weights[1]) - i128::from(weights[0]),
+            exported_total: self.exported,
+            labels: self.labels.clone(),
             warnings: frame_warnings(self.mode),
         })
     }
@@ -768,23 +754,12 @@ impl TreemapLayout {
         let net = after - before;
         self.positive = ((gross + net) / 2) as u64;
         self.negative = ((gross - net) / 2) as u64;
-        let mut exported = [0u64; 2];
-        for (s, source) in [&c.summary.before, &c.summary.after]
-            .into_iter()
-            .enumerate()
-        {
-            let total = match self.metric {
-                Metric::Size => &source.size,
-                Metric::Allocated => &source.allocated,
-            };
-            exported[s] = total
-                .parse()
-                .map_err(|_| ApiError::new("AGGREGATE_OVERFLOW", "导出总量无效"))?;
-        }
+        let [before, after] = [&c.summary.before, &c.summary.after]
+            .map(|source| i128::from(self.metric.select(source.size, source.allocated)));
         self.exported = match self.mode {
-            ChartMode::Before => exported[0] as i128,
-            ChartMode::After => exported[1] as i128,
-            ChartMode::Delta => exported[1] as i128 - exported[0] as i128,
+            ChartMode::Before => before,
+            ChartMode::After => after,
+            ChartMode::Delta => after - before,
         };
         (self.labels, self.rendered) = self.labels(c, control)?;
         control.check()
@@ -832,11 +807,11 @@ impl TreemapLayout {
         for (kind, list) in [(NodeKind::Directory, directories), (NodeKind::File, files)] {
             for item in list {
                 labels.push(TreemapLabel {
-                    node_id: format!("n{}", item.node),
+                    node_id: item.node,
                     name: c.name(item.node).to_owned(),
                     path: c.path(item.node, self.metadata_side(c, item)),
-                    kind: kind.clone(),
-                    weight: item.weight.to_string(),
+                    kind,
+                    weight: item.weight,
                     x: item.rect.x,
                     y: item.rect.y,
                     width: item.rect.w,
@@ -882,7 +857,7 @@ impl TreemapLayout {
                     .min(h);
                 for px in x0..x1 {
                     ticks += 1;
-                    if ticks % 512 == 0 {
+                    if ticks.is_multiple_of(512) {
                         control.check()?;
                     }
                     let cx = ((x + w).min(px as f64 + 1.0) - x.max(px as f64))
@@ -1029,7 +1004,7 @@ fn border(
     let thickness = 3.min(((ex - x).min(ey - y) / 6).max(1));
     for layer in 0..thickness {
         for px in x..ex {
-            if !dashed || (px - x) / 16 % 2 == 0 {
+            if !dashed || ((px - x) / 16).is_multiple_of(2) {
                 for py in [y + layer, ey - 1 - layer] {
                     let i = ((py * ATLAS_WIDTH + px) * 4) as usize;
                     pixels[i..i + 3].copy_from_slice(&color);
@@ -1038,7 +1013,7 @@ fn border(
             }
         }
         for py in y + thickness..ey - thickness {
-            if !dashed || (py - y) / 16 % 2 == 0 {
+            if !dashed || ((py - y) / 16).is_multiple_of(2) {
                 for px in [x + layer, ex - 1 - layer] {
                     let i = ((py * ATLAS_WIDTH + px) * 4) as usize;
                     pixels[i..i + 3].copy_from_slice(&color);

@@ -33,7 +33,7 @@ fn icon_key(r: &ChildRow) -> &str {
     if r.after
         .as_ref()
         .or(r.before.as_ref())
-        .is_some_and(|side| side.kind == "directory")
+        .is_some_and(|side| side.kind == NodeKind::Directory)
     {
         "__dir__"
     } else {
@@ -42,7 +42,10 @@ fn icon_key(r: &ChildRow) -> &str {
 }
 fn kind(r: &ChildRow) -> String {
     if r.status == Status::TypeChanged {
-        if r.before.as_ref().is_some_and(|e| e.kind == "directory") {
+        if r.before
+            .as_ref()
+            .is_some_and(|e| e.kind == NodeKind::Directory)
+        {
             "目录 → 文件".into()
         } else {
             "文件 → 目录".into()
@@ -58,7 +61,7 @@ fn kind(r: &ChildRow) -> String {
 impl Workspace {
     fn tree_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
-        let i = self.selected.as_deref().and_then(|id| self.tree.index(id));
+        let i = self.selected.and_then(|id| self.tree.index(id));
         if key == "up" || key == "down" {
             let down = key == "down";
             let range = if down {
@@ -72,12 +75,12 @@ impl Workspace {
             } else {
                 indices.next_back()
             } {
-                let id = self.tree.lines[j].node().unwrap().node_id.clone();
+                let id = self.tree.lines[j].node().unwrap().node_id;
                 self.select(Some(id), cx);
                 self.tree.scroll.scroll_to_item(j, ScrollStrategy::Nearest);
             }
         } else if let Some(r) = i.and_then(|i| self.tree.lines[i].node()) {
-            let id = r.node_id.clone();
+            let id = r.node_id;
             match key {
                 "right" if r.expandable && !self.tree.open.contains_key(&id) => {
                     self.load_branch(id, true, cx)
@@ -145,7 +148,7 @@ impl Workspace {
                 first,
                 enabled,
             } => {
-                let parent = parent.clone();
+                let parent = *parent;
                 let first = *first;
                 return base
                     .pl_4()
@@ -161,15 +164,14 @@ impl Workspace {
                             .focusable()
                             .tab_stop(true)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.load_branch(parent.clone(), first, cx)
+                                this.load_branch(parent, first, cx)
                             }))
                     });
             }
         };
-        let id = r.node_id.clone();
-        let target = id.clone();
+        let id = r.node_id;
         let expandable = r.expandable;
-        let selected = self.selected.as_ref() == Some(&id);
+        let selected = self.selected == Some(id);
         let open = self.tree.open.contains_key(&id);
         let (status, tint) = match r.status {
             Status::Added => ("新增", palette.gain),
@@ -177,7 +179,7 @@ impl Workspace {
             Status::TypeChanged => ("替换", palette.violet),
             Status::Unchanged if r.has_changes => ("内部", palette.warning),
             Status::Unchanged => ("", palette.sub),
-            Status::Modified if r.size_delta == "0" => ("分配", palette.warning),
+            Status::Modified if r.size_delta == 0 => ("分配", palette.warning),
             Status::Modified => ("修改", palette.accent),
         };
         let arrow = row()
@@ -194,7 +196,7 @@ impl Workspace {
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         if e.click_count() == 1 {
-                            this.toggle_branch(target.clone(), cx)
+                            this.toggle_branch(id, cx)
                         }
                     }))
             });
@@ -220,11 +222,9 @@ impl Workspace {
             .when(!status.is_empty(), |d| {
                 d.child(label(status, tint).text_size(px(11.)).flex_none())
             });
-        let data = |e: &Option<SideValue>| {
-            e.as_ref()
-                .map(|v| metric_value(self.metric, &v.size, &v.allocated).to_owned())
-        };
-        let delta = value(metric_value(self.metric, &r.size_delta, &r.allocated_delta));
+        let data =
+            |e: &Option<SideValue>| e.as_ref().map(|v| self.metric.select(v.size, v.allocated));
+        let delta = self.metric.select(r.size_delta, r.allocated_delta);
         let date = |e: &Option<SideValue>| {
             e.as_ref()
                 .and_then(|v| v.modified.clone())
@@ -240,8 +240,12 @@ impl Workspace {
             "{}    {}   ·   {} → {} B    Δ {} B\n直接子项 {}    后代变化 {}",
             r.name,
             status,
-            data(&r.before).unwrap_or_else(|| "—".into()),
-            data(&r.after).unwrap_or_else(|| "—".into()),
+            data(&r.before)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into()),
+            data(&r.after)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into()),
             delta,
             r.child_count,
             r.changed_descendant_count
@@ -265,9 +269,9 @@ impl Workspace {
         .tooltip(palette.tip(info))
         .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
             this.tree_focus.focus(w, cx);
-            this.select(Some(id.clone()), cx);
+            this.select(Some(id), cx);
             if e.click_count() == 2 && expandable {
-                this.toggle_branch(id.clone(), cx)
+                this.toggle_branch(id, cx)
             }
         }))
         .child(name)
@@ -278,13 +282,10 @@ impl Workspace {
                 .pr_2(),
         )
         .children([data(&r.before), data(&r.after)].map(|n| {
-            number(
-                n.as_deref().map(amount).unwrap_or_else(|| "—".into()),
-                palette.sub,
-            )
-            .w(px(COLS[2].1))
-            .text_right()
-            .pr_2()
+            number(n.map(bytes).unwrap_or_else(|| "—".into()), palette.sub)
+                .w(px(COLS[2].1))
+                .text_right()
+                .pr_2()
         }))
         .children(
             [kind(r), date(&r.before), date(&r.after), attrs]

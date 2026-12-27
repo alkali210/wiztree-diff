@@ -1,69 +1,40 @@
-use crate::{
-    store::{Comparison, NodeId, SideEntry},
-    types::*,
-};
-use serde::{Deserialize, Serialize};
+use crate::{store::Comparison, types::*};
 use std::cmp::Ordering;
 
-pub(crate) fn node_number(id: &str) -> Result<NodeId> {
-    id.strip_prefix('n')
-        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|v| v.parse::<NodeId>().ok())
-        .filter(|v| *v > 0)
-        .ok_or_else(|| ApiError::new("INVALID_NODE", "无效节点 ID"))
-}
-pub fn checked_node(comparison: &Comparison, id: &str) -> Result<NodeId> {
-    let node = node_number(id)?;
-    if comparison.valid_node(node) {
-        Ok(node)
-    } else {
-        Err(ApiError::new("INVALID_NODE", "节点不存在或已过期"))
-    }
-}
-fn parent_number(comparison: &Comparison, parent: Option<&str>) -> Result<NodeId> {
-    let Some(id) = parent else {
+fn parent_number(comparison: &Comparison, parent: Option<NodeId>) -> Result<NodeId> {
+    let Some(node) = parent else {
         return Ok(0);
     };
-    let node = checked_node(comparison, id)?;
-    if comparison.node(node).expandable {
-        Ok(node)
-    } else {
-        Err(ApiError::new("INVALID_PARENT", "文件节点不能展开"))
+    comparison.check_node(node)?;
+    if !comparison.node(node).expandable {
+        return Err(ApiError::new("INVALID_PARENT", "文件节点不能展开"));
     }
+    Ok(node)
 }
-fn kind(entry: &SideEntry) -> String {
-    match entry.kind {
-        NodeKind::File => "file",
-        NodeKind::Directory => "directory",
-    }
-    .into()
-}
+
 fn side(comparison: &Comparison, id: NodeId, index: usize) -> Option<SideValue> {
     comparison.entry(id, index).map(|entry| SideValue {
-        kind: kind(entry),
-        size: entry.size.to_string(),
-        allocated: entry.allocated.to_string(),
+        kind: entry.kind,
+        size: entry.size,
+        allocated: entry.allocated,
         modified: comparison.entry_field(entry, 0).map(str::to_owned),
         attributes: comparison.entry_field(entry, 1).map(str::to_owned),
     })
 }
-fn deltas(comparison: &Comparison, id: NodeId) -> (String, String) {
-    let before = comparison.entry(id, 0);
-    let after = comparison.entry(id, 1);
+fn deltas(comparison: &Comparison, id: NodeId) -> (i128, i128) {
     (
-        (after.map_or(0, |e| e.size) as i128 - before.map_or(0, |e| e.size) as i128).to_string(),
-        (after.map_or(0, |e| e.allocated) as i128 - before.map_or(0, |e| e.allocated) as i128)
-            .to_string(),
+        metric_delta(comparison, id, Metric::Size),
+        metric_delta(comparison, id, Metric::Allocated),
     )
 }
 fn child(comparison: &Comparison, id: NodeId) -> ChildRow {
     let node = comparison.node(id);
     let (size_delta, allocated_delta) = deltas(comparison, id);
     ChildRow {
-        node_id: format!("n{id}"),
+        node_id: id,
         name: comparison.name(id).into(),
         expandable: node.expandable,
-        status: node.status.clone(),
+        status: node.status,
         has_changes: node.has_changes,
         changed_descendant_count: node.changed_descendant_count as u64,
         child_count: comparison.children(id).len() as u64,
@@ -73,33 +44,24 @@ fn child(comparison: &Comparison, id: NodeId) -> ChildRow {
         allocated_delta,
     }
 }
-fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
-    if text.len() > 32768 {
-        return Err(ApiError::new("INVALID_CURSOR", "分页游标过长"));
-    }
-    serde_json::from_str(text).map_err(|_| ApiError::new("INVALID_CURSOR", "无效分页游标"))
-}
-fn encode<T: Serialize>(value: &T) -> Result<String> {
-    serde_json::to_string(value).map_err(|e| ApiError::new("SERIALIZATION_ERROR", e.to_string()))
-}
 fn invalid_cursor() -> ApiError {
     ApiError::new("INVALID_CURSOR", "分页游标范围或排序键无效")
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RootCursor {
-    comparison: String,
-    side: SnapshotSide,
-    path: String,
-    node: NodeId,
+// Pages refer to immutable, ordered node slices. The boundary node validates
+// the position without retaining a copy of a root's potentially long path.
+fn check_boundary(nodes: &[NodeId], rank: usize, node: NodeId) -> Result<()> {
+    if !rank.is_multiple_of(PAGE_SIZE) || nodes.get(rank) != Some(&node) {
+        return Err(invalid_cursor());
+    }
+    Ok(())
 }
 
 pub fn list_roots(
     comparison: &Comparison,
     comparison_id: &str,
     side: SnapshotSide,
-    cursor: Option<&str>,
+    cursor: Option<&RootCursor>,
 ) -> Result<RootPage> {
     comparison.check_id(comparison_id)?;
     let index = match side {
@@ -107,24 +69,16 @@ pub fn list_roots(
         SnapshotSide::After => 1,
     };
     let roots = &comparison.roots[index];
-    let start = if let Some(text) = cursor {
-        let c: RootCursor = decode(text)?;
-        if c.comparison != comparison_id || c.side != side || !comparison.valid_node(c.node) {
+    let start = if let Some(c) = cursor {
+        if c.comparison != comparison_id || c.side != side {
             return Err(invalid_cursor());
         }
-        let position = roots
-            .binary_search_by(|id| {
-                comparison
-                    .canonical_path(*id)
-                    .cmp(&c.path)
-                    .then(id.cmp(&c.node))
-            })
-            .map_err(|_| invalid_cursor())?;
-        position + 1
+        check_boundary(roots, c.rank, c.node)?;
+        c.rank
     } else {
         0
     };
-    let end = (start + 200).min(roots.len());
+    let end = (start + PAGE_SIZE).min(roots.len());
     let rows = roots[start..end]
         .iter()
         .map(|&id| {
@@ -132,42 +86,27 @@ pub fn list_roots(
                 .entry(id, index)
                 .expect("root belongs to its snapshot");
             Root {
-                node_id: format!("n{id}"),
+                node_id: id,
                 path: comparison.path(id, index),
-                kind: kind(entry),
-                size: entry.size.to_string(),
-                allocated: entry.allocated.to_string(),
+                kind: entry.kind,
+                size: entry.size,
+                allocated: entry.allocated,
             }
         })
         .collect();
-    let next_cursor = if end < roots.len() {
-        let node = roots[end - 1];
-        Some(encode(&RootCursor {
-            comparison: comparison_id.into(),
-            side,
-            path: comparison.canonical_path(node),
-            node,
-        })?)
-    } else {
-        None
+    let cursor_at = |rank: usize| RootCursor {
+        comparison: comparison_id.into(),
+        side,
+        rank,
+        node: roots[rank],
     };
     Ok(RootPage {
+        number: start / PAGE_SIZE + 1,
         rows,
-        next_cursor,
+        previous_cursor: start.checked_sub(PAGE_SIZE).map(cursor_at),
+        next_cursor: (end < roots.len()).then(|| cursor_at(end)),
         total_roots: roots.len() as u64,
     })
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cursor {
-    comparison: String,
-    parent: Option<String>,
-    changes: bool,
-    sort: ChildSort,
-    directory: bool,
-    rank: u64,
-    node: NodeId,
 }
 
 fn default_cmp(comparison: &Comparison, a: NodeId, b: NodeId) -> Ordering {
@@ -200,10 +139,9 @@ fn cmp_opt<T>(
 }
 
 fn side_metric(comparison: &Comparison, id: NodeId, side: usize, metric: Metric) -> Option<u64> {
-    comparison.entry(id, side).map(|entry| match metric {
-        Metric::Size => entry.size,
-        Metric::Allocated => entry.allocated,
-    })
+    comparison
+        .entry(id, side)
+        .map(|entry| metric.select(entry.size, entry.allocated))
 }
 
 fn metric_delta(comparison: &Comparison, id: NodeId, metric: Metric) -> i128 {
@@ -224,9 +162,7 @@ fn kind_key(comparison: &Comparison, id: NodeId) -> (u8, &str) {
             (1, "")
         };
     }
-    let current = comparison
-        .entry(id, 1)
-        .or_else(|| comparison.entry(id, 0));
+    let current = comparison.entry(id, 1).or_else(|| comparison.entry(id, 0));
     if current.is_some_and(|e| e.kind == NodeKind::Directory) {
         return (2, "");
     }
@@ -252,10 +188,7 @@ fn parse_datetime(text: &str) -> Option<[u16; 6]> {
     };
     let mut date_parts = date.split(sep);
     let parse_part = |part: &str, max_len: usize| -> Option<u16> {
-        if part.is_empty()
-            || part.len() > max_len
-            || !part.bytes().all(|b| b.is_ascii_digit())
-        {
+        if part.is_empty() || part.len() > max_len || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         part.parse().ok()
@@ -316,8 +249,11 @@ fn sorted_children(comparison: &Comparison, children: &[NodeId], sort: ChildSort
         ChildSortBy::Delta => {
             ordered.sort_unstable_by(|&a, &b| {
                 apply_direction(
-                    metric_delta(comparison, a, sort.metric)
-                        .cmp(&metric_delta(comparison, b, sort.metric)),
+                    metric_delta(comparison, a, sort.metric).cmp(&metric_delta(
+                        comparison,
+                        b,
+                        sort.metric,
+                    )),
                     sort.direction,
                 )
                 .then_with(|| default_cmp(comparison, a, b))
@@ -334,7 +270,7 @@ fn sorted_children(comparison: &Comparison, children: &[NodeId], sort: ChildSort
         }
         ChildSortBy::BeforeModified | ChildSortBy::AfterModified => {
             let side = usize::from(sort.by == ChildSortBy::AfterModified);
-            let mut keyed: Vec<(Option<(Option<[u16; 6]>, &str)>, NodeId)> = children
+            let mut keyed: Vec<_> = children
                 .iter()
                 .map(|&id| {
                     let raw = comparison
@@ -344,15 +280,19 @@ fn sorted_children(comparison: &Comparison, children: &[NodeId], sort: ChildSort
                 })
                 .collect();
             keyed.sort_unstable_by(|(ka, a), (kb, b)| {
-                cmp_opt(*ka, *kb, sort.direction, |(da, ta), (db, tb)| match (da, db) {
-                    (Some(x), Some(y)) => x.cmp(&y),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => ta.cmp(tb),
+                cmp_opt(*ka, *kb, sort.direction, |(da, ta), (db, tb)| {
+                    match (da, db) {
+                        (Some(x), Some(y)) => x.cmp(&y),
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => ta.cmp(tb),
+                    }
                 })
                 .then_with(|| default_cmp(comparison, *a, *b))
             });
-            return keyed.into_iter().map(|(_, id)| id).collect();
+            for (dst, (_, id)) in ordered.iter_mut().zip(keyed) {
+                *dst = id;
+            }
         }
         ChildSortBy::Attributes => {
             let attr = |id: NodeId| {
@@ -374,44 +314,42 @@ fn sorted_children(comparison: &Comparison, children: &[NodeId], sort: ChildSort
     ordered
 }
 
-fn build_child_page_slice(
+fn child_page(
     comparison: &Comparison,
-    comparison_id: &str,
-    parent: Option<&str>,
+    parent: Option<NodeId>,
     changes_only: bool,
     sort: ChildSort,
     children: &[NodeId],
     start: usize,
-) -> Result<(Vec<ChildRow>, Option<String>)> {
-    let end = (start + 200).min(children.len());
+) -> ChildPage {
+    let end = (start + PAGE_SIZE).min(children.len());
     let rows = children[start..end]
         .iter()
         .map(|&id| child(comparison, id))
         .collect();
-    let next_cursor = if end < children.len() {
-        let node = children[end - 1];
-        Some(encode(&Cursor {
-            comparison: comparison_id.into(),
-            parent: parent.map(str::to_owned),
-            changes: changes_only,
-            sort,
-            directory: comparison.node(node).expandable,
-            rank: end as u64,
-            node,
-        })?)
-    } else {
-        None
-    };
-    Ok((rows, next_cursor))
+    let next_cursor = (end < children.len()).then(|| ChildCursor {
+        comparison: comparison.summary.comparison_id.clone(),
+        parent,
+        changes_only,
+        sort,
+        rank: end,
+        node: children[end],
+    });
+    ChildPage {
+        start,
+        rows,
+        next_cursor,
+        total_children: children.len() as u64,
+    }
 }
 
 pub fn list_children(
     comparison: &Comparison,
     comparison_id: &str,
-    parent: Option<&str>,
+    parent: Option<NodeId>,
     changes_only: bool,
     sort: ChildSort,
-    cursor: Option<&str>,
+    cursor: Option<&ChildCursor>,
 ) -> Result<ChildPage> {
     comparison.check_id(comparison_id)?;
     let parent_id = parent_number(comparison, parent)?;
@@ -427,56 +365,41 @@ pub fn list_children(
         owned = sorted_children(comparison, base, sort);
         &owned
     };
-    let start = if let Some(text) = cursor {
-        let c: Cursor = decode(text)?;
+    let start = if let Some(c) = cursor {
         if c.comparison != comparison_id
-            || c.parent.as_deref() != parent
-            || c.changes != changes_only
+            || c.parent != parent
+            || c.changes_only != changes_only
             || c.sort != sort
         {
             return Err(invalid_cursor());
         }
-        let position = usize::try_from(c.rank)
-            .ok()
-            .and_then(|r| r.checked_sub(1))
-            .ok_or_else(invalid_cursor)?;
-        if children.get(position).copied() != Some(c.node)
-            || comparison.node(c.node).expandable != c.directory
-        {
-            return Err(invalid_cursor());
-        }
-        position + 1
+        check_boundary(children, c.rank, c.node)?;
+        c.rank
     } else {
         0
     };
-    let (rows, next_cursor) = build_child_page_slice(
+    Ok(child_page(
         comparison,
-        comparison_id,
         parent,
         changes_only,
         sort,
         children,
         start,
-    )?;
-    Ok(ChildPage {
-        rows,
-        next_cursor,
-        total_children: children.len() as u64,
-    })
+    ))
 }
 
-/// Resolve the 200-row page containing `target_node_id` under `parent` in the requested order.
+/// Resolve the page containing `target_id` under `parent` in the requested order.
 pub fn locate_child_page(
     comparison: &Comparison,
     comparison_id: &str,
-    parent: Option<&str>,
-    target_node_id: &str,
+    parent: Option<NodeId>,
+    target_id: NodeId,
     changes_only: bool,
     sort: ChildSort,
-) -> Result<Option<LocatedChildPage>> {
+) -> Result<Option<ChildPage>> {
     comparison.check_id(comparison_id)?;
     let parent_id = parent_number(comparison, parent)?;
-    let target_id = checked_node(comparison, target_node_id)?;
+    comparison.check_node(target_id)?;
     if comparison.node(target_id).parent != parent_id {
         return Ok(None);
     }
@@ -500,42 +423,52 @@ pub fn locate_child_page(
                 .expect("target verified in base");
             (&owned[..], pos)
         };
-    let start = (position / 200) * 200;
-    let (rows, next_cursor) = build_child_page_slice(
+    let start = (position / PAGE_SIZE) * PAGE_SIZE;
+    Ok(Some(child_page(
         comparison,
-        comparison_id,
         parent,
         changes_only,
         sort,
         children,
         start,
-    )?;
-    Ok(Some(LocatedChildPage {
-        start: start as u64,
-        rows,
-        next_cursor,
-        total_children: children.len() as u64,
-    }))
+    )))
 }
 
-pub fn get_details(comparison: &Comparison, node_id: &str) -> Result<NodeDetails> {
-    let id = checked_node(comparison, node_id)?;
+pub fn get_details(comparison: &Comparison, id: NodeId) -> Result<NodeDetails> {
+    comparison.check_node(id)?;
     let entry = |index| {
         comparison.entry(id, index).map(|e| {
-        let [modified, attributes, files, folders, mft, parent_mft, accessed, created, direct_size,
-            direct_allocated, drive_capacity, free_space, used_space, reserved_space] = comparison.entry_details(e).map(|v| v.map(str::to_owned));
-        Entry {
-            path: comparison.path(id, index), kind: kind(e), size: e.size.to_string(), allocated: e.allocated.to_string(),
-            modified, attributes, files, folders, mft, parent_mft, accessed, created, direct_size, direct_allocated,
-            drive_capacity, free_space, used_space, reserved_space, hardlink_count: e.hardlink_count as u64,
-        }
-    })
+            let [modified, attributes, files, folders, mft, parent_mft, accessed, created,
+                direct_size, direct_allocated, drive_capacity, free_space, used_space, reserved_space] =
+                comparison.entry_details(e).map(|v| v.map(str::to_owned));
+            Entry {
+                path: comparison.path(id, index),
+                kind: e.kind,
+                size: e.size,
+                allocated: e.allocated,
+                modified,
+                attributes,
+                files,
+                folders,
+                mft,
+                parent_mft,
+                accessed,
+                created,
+                direct_size,
+                direct_allocated,
+                drive_capacity,
+                free_space,
+                used_space,
+                reserved_space,
+                hardlink_count: u64::from(e.hardlink_count),
+            }
+        })
     };
     let (size_delta, allocated_delta) = deltas(comparison, id);
     let parent = comparison.node(id).parent;
     Ok(NodeDetails {
-        node_id: node_id.into(),
-        parent_id: (parent != 0).then(|| format!("n{parent}")),
+        node_id: id,
+        parent_id: (parent != 0).then_some(parent),
         before: entry(0),
         after: entry(1),
         size_delta,

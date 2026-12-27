@@ -3,11 +3,11 @@ use super::*;
 use wiztree_diff_lib::types::Result;
 use wiztree_diff_lib::{diff, store::Comparison};
 
-fn path_nodes(c: &Comparison, id: &str) -> Result<Vec<(String, String)>> {
-    let mut node = diff::checked_node(c, id)?;
+fn path_nodes(c: &Comparison, mut node: NodeId) -> Result<Vec<(NodeId, String)>> {
+    c.check_node(node)?;
     let mut path = Vec::new();
     while node != 0 {
-        path.push((format!("n{node}"), c.name(node).to_owned()));
+        path.push((node, c.name(node).to_owned()));
         node = c.node(node).parent;
     }
     path.reverse();
@@ -16,20 +16,20 @@ fn path_nodes(c: &Comparison, id: &str) -> Result<Vec<(String, String)>> {
 
 fn locate(
     c: &Comparison,
-    chain: Vec<String>,
+    chain: Vec<NodeId>,
     changed: bool,
     sort: ChildSort,
-) -> Result<Vec<(String, LocatedChildPage)>> {
+) -> Result<Vec<(NodeId, ChildPage)>> {
     let mut plan = Vec::new();
-    let mut parent = String::new();
+    let mut parent = WORKSPACE;
     let mut budget = LIMIT;
     let len = chain.len();
     for (index, id) in chain.into_iter().enumerate() {
         let mut page = diff::locate_child_page(
             c,
             &c.summary.comparison_id,
-            (!parent.is_empty()).then_some(parent.as_str()),
-            &id,
+            (parent != WORKSPACE).then_some(parent),
+            id,
             changed,
             sort,
         )?
@@ -44,7 +44,7 @@ fn locate(
                 .iter()
                 .position(|r| r.node_id == id)
                 .expect("located target");
-            page.start += pos as u64;
+            page.start += pos;
             page.rows = vec![page.rows.swap_remove(pos)];
             page.next_cursor = None;
         }
@@ -56,12 +56,12 @@ fn locate(
 }
 
 impl Workspace {
-    pub(super) fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn select(&mut self, id: Option<NodeId>, cx: &mut Context<Self>) {
         self.tree.navigation += 1;
         self.tree_target = None;
         self.crumbs.clear();
         self.details = None;
-        if let Some(id) = &id {
+        if let Some(id) = id {
             let result = self
                 .service
                 .comparison(self.id())
@@ -86,7 +86,7 @@ impl Workspace {
 
     pub(super) fn reveal(
         &mut self,
-        id: String,
+        id: NodeId,
         expand: bool,
         changed: bool,
         cx: &mut Context<Self>,
@@ -95,15 +95,15 @@ impl Workspace {
             self.tree.changed = false;
             self.tree.reset(false);
         }
-        self.select(Some(id.clone()), cx);
+        self.select(Some(id), cx);
         self.tree_target = Some((id, expand));
         self.refresh_tree(cx)
     }
-    fn scroll_to(&mut self, id: &str, expand: bool, cx: &mut Context<Self>) {
+    fn scroll_to(&mut self, id: NodeId, expand: bool, cx: &mut Context<Self>) {
         if let Some(i) = self.tree.index(id) {
             self.tree.scroll.scroll_to_item(i, ScrollStrategy::Center);
-            if expand && !self.tree.open.contains_key(id) {
-                self.load_branch(id.to_owned(), true, cx)
+            if expand && !self.tree.open.contains_key(&id) {
+                self.load_branch(id, true, cx)
             }
         }
         cx.notify()
@@ -112,28 +112,26 @@ impl Workspace {
         if !self.confirmed {
             return;
         }
-        if self.tree.sort.metric != self.metric {
-            self.tree.sort.metric = self.metric;
-            if matches!(
+        // Cursors include the sort key. A display-only metric change leaves
+        // name, type and date order (and their existing pages) unchanged.
+        if self.tree.sort.metric != self.metric
+            && matches!(
                 self.tree.sort.by,
                 ChildSortBy::Before | ChildSortBy::After | ChildSortBy::Delta
-            ) {
-                self.reload_order();
-            }
+            )
+        {
+            self.tree.sort.metric = self.metric;
+            self.reload_order();
         }
         if !self.show_tree {
             return;
         }
         if let Some((id, expand)) = self.tree_target.take() {
-            if self.tree.index(&id).is_some() {
-                self.scroll_to(&id, expand, cx);
+            if self.tree.index(id).is_some() {
+                self.scroll_to(id, expand, cx);
                 return;
             }
-            let chain = self
-                .crumbs
-                .iter()
-                .map(|(key, _)| key.clone())
-                .collect::<Vec<_>>();
+            let chain = self.crumbs.iter().map(|(key, _)| *key).collect::<Vec<_>>();
             if chain.is_empty() {
                 return;
             }
@@ -148,15 +146,15 @@ impl Workspace {
             cx.spawn(async move |this, cx| {
                 let result = worker.await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.tree.navigation != epoch || this.selected.as_ref() != Some(&id) {
+                    if this.tree.navigation != epoch || this.selected != Some(id) {
                         return;
                     }
                     match result {
                         Ok(pages) => {
                             this.tree.merge(pages);
-                            this.tree.trim("", Some(&id));
+                            this.tree.trim(WORKSPACE, Some(id));
                             this.tree.flatten();
-                            this.scroll_to(&id, expand, cx);
+                            this.scroll_to(id, expand, cx);
                             this.restore_branches(cx);
                         }
                         Err(e) => {
@@ -168,34 +166,33 @@ impl Workspace {
             })
             .detach();
         }
-        if !self.tree.open.contains_key("") {
-            self.load_branch(String::new(), true, cx)
+        if !self.tree.open.contains_key(&WORKSPACE) {
+            self.load_branch(WORKSPACE, true, cx)
         }
     }
-    pub(super) fn load_branch(&mut self, parent: String, first: bool, cx: &mut Context<Self>) {
-        let Some((serial, cursor)) = self.tree.start(&parent, first) else {
+    pub(super) fn load_branch(&mut self, parent: NodeId, first: bool, cx: &mut Context<Self>) {
+        let Some((serial, cursor)) = self.tree.start(parent, first) else {
             return;
         };
         let comparison = self.id().to_owned();
         let service = self.service.clone();
         let (sort, changed) = (self.tree.sort, self.tree.changed);
-        let target = parent.clone();
         let worker = cx.background_executor().spawn(async move {
             let c = service.comparison(&comparison)?;
             diff::list_children(
                 &c,
                 &comparison,
-                (!target.is_empty()).then_some(target.as_str()),
+                (parent != WORKSPACE).then_some(parent),
                 changed,
                 sort,
-                cursor.as_deref(),
+                cursor.as_ref(),
             )
         });
         cx.spawn(async move |this, cx| {
             let page = worker.await.map_err(message);
             let _ = this.update(cx, |this, cx| {
                 let tree = &mut this.tree;
-                if !tree.finish(&parent, serial, page) {
+                if !tree.finish(parent, serial, page) {
                     return;
                 }
                 let top =
@@ -204,10 +201,10 @@ impl Workspace {
                     .lines
                     .get(top)
                     .and_then(|l| l.node())
-                    .map(|n| n.node_id.clone());
-                tree.trim(&parent, this.selected.as_deref());
+                    .map(|n| n.node_id);
+                tree.trim(parent, this.selected);
                 tree.flatten();
-                if let Some(index) = anchor.and_then(|id| tree.index(&id)).filter(|&i| i != top) {
+                if let Some(index) = anchor.and_then(|id| tree.index(id)).filter(|&i| i != top) {
                     tree.scroll
                         .scroll_to_item_strict(index, ScrollStrategy::Top);
                 }
@@ -228,7 +225,7 @@ impl Workspace {
             .iter()
             .filter_map(|l| l.node())
             .filter(|r| self.tree.restore.contains(&r.node_id))
-            .map(|r| r.node_id.clone())
+            .map(|r| r.node_id)
             .collect::<Vec<_>>();
         for id in ids {
             self.tree.restore.remove(&id);
@@ -237,9 +234,9 @@ impl Workspace {
             }
         }
     }
-    pub(super) fn toggle_branch(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(super) fn toggle_branch(&mut self, id: NodeId, cx: &mut Context<Self>) {
         if self.tree.open.contains_key(&id) {
-            self.tree.close(&id);
+            self.tree.close(id);
             cx.notify();
         } else {
             self.load_branch(id, true, cx)
@@ -253,7 +250,7 @@ impl Workspace {
     }
     fn reload_order(&mut self) {
         self.tree.reset(true);
-        self.tree_target = self.selected.clone().map(|id| (id, false));
+        self.tree_target = self.selected.map(|id| (id, false));
     }
     pub(super) fn sort(&mut self, by: ChildSortBy, cx: &mut Context<Self>) {
         let dir = if self.tree.sort.by == by {
@@ -291,13 +288,13 @@ impl Workspace {
             trail = trail.child(label("…", palette.muted))
         }
         for (i, (id, name)) in self.crumbs.iter().enumerate().skip(len.saturating_sub(3)) {
-            let key = id.clone();
+            let key = *id;
             let expand = i + 1 < len
                 || self.details.as_ref().is_some_and(|d| {
                     [&d.before, &d.after]
                         .into_iter()
                         .flatten()
-                        .any(|e| e.kind == "directory")
+                        .any(|e| e.kind == NodeKind::Directory)
                 });
             trail = trail.child(label("›", palette.muted)).child(
                 palette
@@ -307,9 +304,9 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .tooltip(palette.tip(name.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.reveal(key.clone(), expand, true, cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.reveal(key, expand, true, cx)),
+                    ),
             );
         }
         trail

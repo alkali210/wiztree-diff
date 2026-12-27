@@ -5,7 +5,6 @@ use crate::{
 use hashbrown::HashTable;
 use std::{collections::HashMap, hash::BuildHasher, path::Path, sync::Mutex};
 
-pub type NodeId = u32;
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
 pub struct TextRef {
     block: u32,
@@ -243,8 +242,11 @@ impl Comparison {
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id as usize - 1]
     }
-    pub fn valid_node(&self, id: NodeId) -> bool {
-        id != 0 && id as usize <= self.nodes.len()
+    pub fn check_node(&self, id: NodeId) -> Result<()> {
+        if id == 0 || id as usize > self.nodes.len() {
+            return Err(ApiError::new("INVALID_NODE", "节点不存在或已过期"));
+        }
+        Ok(())
     }
     pub fn text(&self, r: TextRef) -> &str {
         self.strings.get(r)
@@ -448,11 +450,9 @@ fn empty_summary() -> SourceSummary {
         rows: 0,
         files: 0,
         folders: 0,
-        roots: Vec::new(),
         root_count: 0,
-        roots_truncated: false,
-        size: "0".into(),
-        allocated: "0".into(),
+        size: 0,
+        allocated: 0,
     }
 }
 impl Builder {
@@ -538,8 +538,7 @@ impl Builder {
         if value.is_empty() {
             return Ok(TextRef::default());
         }
-        if self.last_prefix.len as usize == value.len()
-            && self.data.text(self.last_prefix) == value
+        if self.last_prefix.len as usize == value.len() && self.data.text(self.last_prefix) == value
         {
             return Ok(self.last_prefix);
         }
@@ -986,10 +985,9 @@ impl Builder {
                                 .data
                                 .entry_field(e, 2)
                                 .is_some_and(|v| v.parse::<u64>().unwrap() != counts[side * 2])
-                                || self
-                                    .data
-                                    .entry_field(e, 3)
-                                    .is_some_and(|v| v.parse::<u64>().unwrap() != counts[side * 2 + 1])
+                                || self.data.entry_field(e, 3).is_some_and(|v| {
+                                    v.parse::<u64>().unwrap() != counts[side * 2 + 1]
+                                })
                             {
                                 mismatches += 1;
                             }
@@ -1112,35 +1110,14 @@ impl Builder {
             }
             let mut roots = std::mem::take(&mut self.data.roots[side]);
             roots.sort_unstable_by(|a, b| canonical_cmp(&self.data, *a, *b).then(a.cmp(b)));
-            let preview: Vec<Root> = roots
-                .iter()
-                .take(200)
-                .map(|id| {
-                    let e = self.data.entry(*id, side).unwrap();
-                    Root {
-                        node_id: format!("n{id}"),
-                        path: self.data.path(*id, side),
-                        kind: if e.kind == NodeKind::File {
-                            "file"
-                        } else {
-                            "directory"
-                        }
-                        .into(),
-                        size: e.size.to_string(),
-                        allocated: e.allocated.to_string(),
-                    }
-                })
-                .collect();
             let summary = if side == 0 {
                 &mut self.data.summary.before
             } else {
                 &mut self.data.summary.after
             };
-            summary.size = size.to_string();
-            summary.allocated = allocated.to_string();
+            summary.size = size;
+            summary.allocated = allocated;
             summary.root_count = roots.len() as u64;
-            summary.roots_truncated = roots.len() > 200;
-            summary.roots = preview;
             self.data.roots[side] = roots;
             if nested_missing > 0 {
                 self.data.summary.warnings.push(format!("{}快照有 {nested_missing} 个嵌套导出根缺少中间父目录记录；导出范围可能不完整，工作区汇总不重复累加嵌套根",if side==0{"之前"}else{"之后"}));
@@ -1382,26 +1359,18 @@ pub fn build_comparison(
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Comparison> {
     let mut builder = Builder::new(comparison_id, estimate_rows(before), estimate_rows(after));
-    builder.data.summary.before = import::load_batched(
-        before,
-        0,
-        control,
-        progress,
-        |batch| builder.add_batch(0, batch),
-    )?;
-    builder.data.summary.after = import::load_batched(
-        after,
-        1,
-        control,
-        progress,
-        |batch| builder.add_batch(1, batch),
-    )?;
+    builder.data.summary.before = import::load_batched(before, 0, control, progress, |batch| {
+        builder.add_batch(0, batch)
+    })?;
+    builder.data.summary.after = import::load_batched(after, 1, control, progress, |batch| {
+        builder.add_batch(1, batch)
+    })?;
     builder.data.summary.order_warning = import::snapshot_order_warning(
         builder.data.summary.before.description.as_deref(),
         builder.data.summary.after.description.as_deref(),
     );
     progress(Progress {
-        phase: "finalizing",
+        phase: import::ImportPhase::Finalizing,
         bytes_read: 0,
         total_bytes: 0,
         rows: builder.data.summary.before.rows + builder.data.summary.after.rows,

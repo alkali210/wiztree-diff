@@ -11,19 +11,26 @@ enum Tab {
 #[derive(Clone, PartialEq)]
 struct Scope {
     comparison: String,
-    node: Option<String>,
+    node: Option<NodeId>,
     side: SnapshotSide,
     metric: Metric,
 }
+#[derive(Default)]
+enum Extensions {
+    #[default]
+    Idle,
+    Loading,
+    Ready(ExtensionPage),
+    Failed(String, Option<ExtensionCursor>),
+}
+
 #[derive(Default)]
 pub(super) struct Inspector {
     tab: Tab,
     scope: Option<Scope>,
     category: Option<FileCategoriesData>,
-    extensions: Option<ExtensionPage>,
-    history: Vec<Option<String>>,
+    extensions: Extensions,
     version: u64,
-    error: Option<String>,
     fields: bool,
     scroll: ScrollHandle,
 }
@@ -31,10 +38,8 @@ impl Inspector {
     pub fn reset(&mut self) {
         self.scope = None;
         self.version += 1;
-        self.history.clear();
-        self.extensions = None;
+        self.extensions = Extensions::Idle;
         self.category = None;
-        self.error = None;
         self.fields = false;
         self.scroll = ScrollHandle::new();
     }
@@ -94,15 +99,17 @@ fn details(palette: &'static Palette, d: &NodeDetails, full: bool) -> Div {
                 .children(["之前", "之后"].map(|s| label(s, palette.accent).flex_1().text_right())),
         )
         .child(detail_row(palette, d, "类型", |e| {
-            Some(if e.kind == "directory" {
+            Some(if e.kind == NodeKind::Directory {
                 "目录".into()
             } else {
                 "文件".into()
             })
         }))
-        .child(detail_row(palette, d, "大小 B", |e| Some(e.size.clone())))
+        .child(detail_row(palette, d, "大小 B", |e| {
+            Some(e.size.to_string())
+        }))
         .child(detail_row(palette, d, "分配 B", |e| {
-            Some(e.allocated.clone())
+            Some(e.allocated.to_string())
         }))
         .child(detail_row(palette, d, "修改", |e| e.modified.clone()))
         .child(detail_row(palette, d, "属性", |e| e.attributes.clone()))
@@ -249,17 +256,15 @@ impl Workspace {
         }
         let scope = Scope {
             comparison: self.id().to_owned(),
-            node: self.selected.clone(),
+            node: self.selected,
             side: self.side(),
             metric: self.metric,
         };
         if self.info.scope.as_ref() != Some(&scope) {
             self.info.scope = Some(scope);
-            self.info.extensions = None;
-            self.info.history.clear();
+            self.info.extensions = Extensions::Idle;
             self.info.version += 1;
             self.info.scroll = ScrollHandle::new();
-            self.info.error = None;
         }
         if !self.show_side {
             return;
@@ -274,9 +279,8 @@ impl Workspace {
                 Err(e) => self.notice = Some(message(e)),
             }
         }
-        if self.info.tab == Tab::Extensions && self.info.history.is_empty() {
-            self.info.history.push(None);
-            self.extension_page(cx);
+        if self.info.tab == Tab::Extensions && matches!(self.info.extensions, Extensions::Idle) {
+            self.extension_page(None, cx);
         } else {
             self.request_extension_icons(cx);
         }
@@ -285,44 +289,44 @@ impl Workspace {
         if !self.show_side || self.info.tab != Tab::Extensions {
             return;
         }
-        if let Some(page) = &self.info.extensions {
+        if let Extensions::Ready(page) = &self.info.extensions {
             self.request_icons(page.rows.iter().map(|r| r.extension.clone()).collect(), cx);
         }
     }
-    fn extension_page(&mut self, cx: &mut Context<Self>) {
+    fn extension_page(&mut self, cursor: Option<ExtensionCursor>, cx: &mut Context<Self>) {
         let Some(scope) = self.info.scope.clone() else {
             return;
         };
-        let cursor = self.info.history.last().cloned().flatten();
         self.info.version += 1;
         let version = self.info.version;
-        self.info.extensions = None;
-        self.info.error = None;
+        self.info.extensions = Extensions::Loading;
         self.info.scroll = ScrollHandle::new();
         let service = self.service.clone();
         let task = cx.background_executor().spawn(async move {
-            let data = service.comparison(&scope.comparison)?;
-            file_extensions::list_extensions(
-                &data,
-                &scope.comparison,
-                scope.node.as_deref(),
-                scope.side,
-                scope.metric,
-                cursor.as_deref(),
-            )
+            let result = service.comparison(&scope.comparison).and_then(|data| {
+                file_extensions::list_extensions(
+                    &data,
+                    &scope.comparison,
+                    scope.node,
+                    scope.side,
+                    scope.metric,
+                    cursor.as_ref(),
+                )
+            });
+            (result, cursor)
         });
         cx.spawn(async move |this, cx| {
-            let page = task.await;
+            let (page, cursor) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.info.version != version {
                     return;
                 }
                 match page {
                     Ok(page) => {
-                        this.info.extensions = Some(page);
+                        this.info.extensions = Extensions::Ready(page);
                         this.request_extension_icons(cx);
                     }
-                    Err(e) => this.info.error = Some(message(e)),
+                    Err(e) => this.info.extensions = Extensions::Failed(message(e), cursor),
                 }
                 cx.notify()
             });
@@ -335,7 +339,7 @@ impl Workspace {
         key: usize,
         name: &str,
         n: u64,
-        (weight, total): (&str, i128),
+        (weight, total): (u64, u64),
         tint: u32,
         icon: Option<Div>,
     ) -> Stateful<Div> {
@@ -352,9 +356,9 @@ impl Workspace {
                     .children(icon)
                     .child(label(name.to_owned(), palette.text).flex_1().truncate())
                     .child(number(count(n), palette.muted).text_size(px(12.)))
-                    .child(number(amount(weight), palette.sub).w(px(85.)).text_right()),
+                    .child(number(bytes(weight), palette.sub).w(px(85.)).text_right()),
             )
-            .child(bar(palette, ratio(value(weight), total), tint))
+            .child(bar(palette, ratio(weight.into(), total.into()), tint))
     }
     fn categories(&self) -> Div {
         let palette = self.palette;
@@ -367,12 +371,12 @@ impl Workspace {
         } else {
             &categories.after
         };
-        let raw = metric_value(self.metric, &total.size, &total.allocated);
+        let raw = self.metric.select(total.size, total.allocated);
         col()
             .gap_1()
             .child(section(
                 palette,
-                &format!("全部文件 · {}    {}", self.side_caption(), amount(raw)),
+                &format!("全部文件 · {}    {}", self.side_caption(), bytes(raw)),
             ))
             .children(categories.items.iter().enumerate().map(|(i, e)| {
                 let (name, tint) = category_style(palette, &e.category);
@@ -382,7 +386,7 @@ impl Workspace {
                     i,
                     name,
                     v.files,
-                    (metric_value(self.metric, &v.size, &v.allocated), value(raw)),
+                    (self.metric.select(v.size, v.allocated), raw),
                     tint,
                     None,
                 )
@@ -396,26 +400,24 @@ impl Workspace {
     }
     fn extensions(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette;
-        if let Some(e) = &self.info.error {
-            return col().child(label(e.clone(), palette.loss)).child(
-                palette
-                    .button("retry-ext", "重试")
-                    .on_click(cx.listener(|this, _, _, cx| this.extension_page(cx))),
-            );
-        }
-        let Some(page) = &self.info.extensions else {
-            return label("读取扩展名中…", palette.muted);
+        let page = match &self.info.extensions {
+            Extensions::Ready(page) => page,
+            Extensions::Idle | Extensions::Loading => return label("读取扩展名中…", palette.muted),
+            Extensions::Failed(error, cursor) => {
+                let cursor = cursor.clone();
+                return col().child(label(error.clone(), palette.loss)).child(
+                    palette.button("retry-ext", "重试").on_click(
+                        cx.listener(move |this, _, _, cx| this.extension_page(cursor.clone(), cx)),
+                    ),
+                );
+            }
         };
         let scope = if self.selected.is_none() {
             "全部文件"
         } else {
             "所选项目"
         };
-        let total = value(metric_value(
-            self.metric,
-            &page.total.size,
-            &page.total.allocated,
-        ));
+        let total = self.metric.select(page.total.size, page.total.allocated);
         let mut out = col().gap_1().child(section(
             palette,
             &format!(
@@ -427,30 +429,19 @@ impl Workspace {
         if page.rows.is_empty() {
             return out.child(label("该侧没有文件", palette.sub));
         }
-        let prev = self.info.history.len() > 1;
-        let next = page.next_cursor.clone();
-        if prev || next.is_some() {
+        if page.previous_cursor.is_some() || page.next_cursor.is_some() {
             out = out.child(
                 row()
                     .justify_between()
-                    .when(prev, |d| {
+                    .when_some(page.previous_cursor.clone(), |d, cursor| {
                         d.child(palette.button("prev-ext", "上一页").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.info.history.pop();
-                                this.extension_page(cx)
-                            },
+                            move |this, _, _, cx| this.extension_page(Some(cursor.clone()), cx),
                         )))
                     })
-                    .child(label(
-                        format!("第 {} 页", self.info.history.len()),
-                        palette.sub,
-                    ))
-                    .when_some(next, |d, cursor| {
+                    .child(label(format!("第 {} 页", page.number), palette.sub))
+                    .when_some(page.next_cursor.clone(), |d, cursor| {
                         d.child(palette.button("next-ext", "下一页").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.info.history.push(Some(cursor.clone()));
-                                this.extension_page(cx)
-                            },
+                            move |this, _, _, cx| this.extension_page(Some(cursor.clone()), cx),
                         )))
                     }),
             );
@@ -472,7 +463,7 @@ impl Workspace {
                     &e.extension
                 },
                 e.files,
-                (metric_value(self.metric, &e.size, &e.allocated), total),
+                (self.metric.select(e.size, e.allocated), total),
                 u32::from_be_bytes([0, r, g, b]),
                 Some(self.icon(&e.extension)),
             )
@@ -489,7 +480,7 @@ impl Workspace {
         let (name, before, after, scope) = if let Some(d) = &self.details {
             let side = |e: &Option<Entry>| {
                 e.as_ref()
-                    .map(|e| value(metric_value(m, &e.size, &e.allocated)))
+                    .map(|e| i128::from(m.select(e.size, e.allocated)))
             };
             (
                 self.crumbs
@@ -652,6 +643,9 @@ impl Inspector {
         self.category.as_ref().map(|c| c.items.len())
     }
     pub(super) fn extension_page_size(&self) -> Option<usize> {
-        self.extensions.as_ref().map(|p| p.rows.len())
+        match &self.extensions {
+            Extensions::Ready(page) => Some(page.rows.len()),
+            _ => None,
+        }
     }
 }

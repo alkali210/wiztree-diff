@@ -1,6 +1,7 @@
 use super::*;
 
-pub fn bytes(n: i128) -> String {
+pub fn bytes(n: impl Into<i128>) -> String {
+    let n = n.into();
     let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let a = n.unsigned_abs();
     let mut d = 1;
@@ -23,12 +24,6 @@ pub fn bytes(n: i128) -> String {
 pub fn signed(n: i128) -> String {
     format!("{}{}", if n > 0 { "+" } else { "" }, bytes(n))
 }
-pub fn value(n: &str) -> i128 {
-    n.parse().expect("validated byte value")
-}
-pub fn amount(n: &str) -> String {
-    bytes(value(n))
-}
 pub fn count(n: u64) -> String {
     let s = n.to_string();
     let mut r = String::new();
@@ -40,14 +35,8 @@ pub fn count(n: u64) -> String {
     }
     r
 }
-pub fn metric_value<'a>(m: Metric, size: &'a str, allocated: &'a str) -> &'a str {
-    match m {
-        Metric::Size => size,
-        Metric::Allocated => allocated,
-    }
-}
 pub fn total(m: Metric, s: &SourceSummary) -> i128 {
-    value(metric_value(m, &s.size, &s.allocated))
+    i128::from(m.select(s.size, s.allocated))
 }
 pub fn message(e: ApiError) -> String {
     let mut parts = vec![format!("[{}] {}", e.code, e.message)];

@@ -1,6 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ui;
+
 use gpui::{prelude::*, *};
+use gpui_platform_windows::WindowsPlatform;
+use std::rc::Rc;
+
+fn application() -> Application {
+    let platform = WindowsPlatform::new(false).expect("无法初始化 Windows 图形界面");
+    Application::with_platform(Rc::new(platform))
+}
+
 fn options(cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
     WindowOptions {
@@ -15,8 +24,9 @@ fn options(cx: &App) -> WindowOptions {
         ..Default::default()
     }
 }
+
 fn main() {
-    gpui_platform::application().run(|cx| {
+    application().run(|cx| {
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()

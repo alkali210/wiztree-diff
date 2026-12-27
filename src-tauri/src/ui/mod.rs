@@ -17,6 +17,7 @@ use gpui::{prelude::*, *};
 use std::{path::PathBuf, sync::Arc};
 use wiztree_diff_lib::{runtime::AppState, types::*};
 
+const WORKSPACE: NodeId = 0;
 const DEFER_ROWS: u64 = 1_000_000;
 fn defer_treemap(before: u64, after: u64) -> bool {
     before.saturating_add(after) >= DEFER_ROWS
@@ -41,17 +42,17 @@ pub struct Workspace {
     panels: layout::Panels,
     tree: tree_model::Tree,
     tree_focus: FocusHandle,
-    tree_target: Option<(String, bool)>,
+    tree_target: Option<(NodeId, bool)>,
     details: Option<NodeDetails>,
-    crumbs: Vec<(String, String)>,
+    crumbs: Vec<(NodeId, String)>,
     scroll_drag: Option<scroll::Drag>,
     icons: icons::Icons,
-    selected: Option<String>,
+    selected: Option<NodeId>,
     show_tree: bool,
     show_map: bool,
     show_side: bool,
     root_scroll: ScrollHandle,
-    roots: Option<(SnapshotSide, RootPage, Vec<Option<String>>)>,
+    roots: Option<(SnapshotSide, RootPage)>,
 }
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -131,21 +132,17 @@ impl Workspace {
     fn open_roots(
         &mut self,
         side: SnapshotSide,
-        history: Vec<Option<String>>,
+        cursor: Option<RootCursor>,
         cx: &mut Context<Self>,
     ) {
-        let result = self.service.comparison(self.id()).and_then(|c| {
-            wiztree_diff_lib::diff::list_roots(
-                &c,
-                self.id(),
-                side,
-                history.last().and_then(Option::as_deref),
-            )
-        });
+        let result = self
+            .service
+            .comparison(self.id())
+            .and_then(|c| wiztree_diff_lib::diff::list_roots(&c, self.id(), side, cursor.as_ref()));
         match result {
             Ok(page) => {
                 self.root_scroll = ScrollHandle::new();
-                self.roots = Some((side, page, history));
+                self.roots = Some((side, page));
             }
             Err(e) => self.notice = Some(message(e)),
         }
@@ -165,23 +162,12 @@ impl Workspace {
                         format!("{}导出根  {}  ›", title, count(src.root_count)),
                     )
                     .bg(rgb(palette.panel))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.open_roots(side, vec![None], cx)),
-                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_roots(side, None, cx)))
             }),
         )
     }
-    fn root_review(
-        &self,
-        side: SnapshotSide,
-        page: &RootPage,
-        history: &[Option<String>],
-        cx: &Context<Self>,
-    ) -> Div {
+    fn root_review(&self, side: SnapshotSide, page: &RootPage, cx: &Context<Self>) -> Div {
         let palette = self.palette;
-        let prev = history[..history.len() - 1].to_vec();
-        let mut next = history.to_vec();
-        next.push(page.next_cursor.clone());
         col()
             .p_5()
             .gap_3()
@@ -203,15 +189,15 @@ impl Workspace {
                         palette.text,
                     ))
                     .child(div().flex_1())
-                    .when(!prev.is_empty(), |d| {
+                    .when_some(page.previous_cursor.clone(), |d, cursor| {
                         d.child(palette.button("prev", "上一页").on_click(cx.listener(
-                            move |this, _, _, cx| this.open_roots(side, prev.clone(), cx),
+                            move |this, _, _, cx| this.open_roots(side, Some(cursor.clone()), cx),
                         )))
                     })
-                    .child(number(format!("{}", history.len()), palette.accent))
-                    .when(page.next_cursor.is_some(), |d| {
+                    .child(number(page.number.to_string(), palette.accent))
+                    .when_some(page.next_cursor.clone(), |d, cursor| {
                         d.child(palette.button("next", "下一页").on_click(cx.listener(
-                            move |this, _, _, cx| this.open_roots(side, next.clone(), cx),
+                            move |this, _, _, cx| this.open_roots(side, Some(cursor.clone()), cx),
                         )))
                     })
                     .child(
@@ -230,7 +216,7 @@ impl Workspace {
                     .min_h_0()
                     .child(
                         col()
-                            .id(("roots", history.len()))
+                            .id(("roots", page.number))
                             .h_full()
                             .min_w_0()
                             .track_scroll(&self.root_scroll)
@@ -246,8 +232,8 @@ impl Workspace {
                                     .gap_4()
                                     .bg(rgb(palette.panel))
                                     .when(self.confirmed, |d| {
-                                        let id = r.node_id.clone();
-                                        let folder = r.kind == "directory";
+                                        let id = r.node_id;
+                                        let folder = r.kind == NodeKind::Directory;
                                         d.cursor_pointer()
                                             .focusable()
                                             .tab_stop(true)
@@ -255,13 +241,13 @@ impl Workspace {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.roots = None;
                                                 this.show_tree = true;
-                                                this.reveal(id.clone(), folder, false, cx)
+                                                this.reveal(id, folder, false, cx)
                                             }))
                                     })
                                     .tooltip(palette.tip(r.path.clone()))
                                     .child(label(r.path.clone(), palette.text).truncate().flex_1())
                                     .child(number(
-                                        amount(metric_value(self.metric, &r.size, &r.allocated)),
+                                        bytes(self.metric.select(r.size, r.allocated)),
                                         palette.sub,
                                     ))
                             })),
@@ -373,8 +359,8 @@ impl Render for Workspace {
                     .bg(rgb(palette.warning_bg)),
                 )
             }
-            root.child(if let Some((side, page, history)) = &self.roots {
-                self.root_review(*side, page, history, cx)
+            root.child(if let Some((side, page)) = &self.roots {
+                self.root_review(*side, page, cx)
             } else if !self.confirmed {
                 self.scope_warning(s, cx)
             } else {

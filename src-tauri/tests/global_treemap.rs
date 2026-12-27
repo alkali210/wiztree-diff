@@ -1,10 +1,15 @@
-use std::{cell::RefCell, collections::HashMap, ops::Deref};
+use std::{
+    cell::RefCell,
+    collections::{hash_map::Entry, HashMap},
+    ops::Deref,
+};
 use wiztree_diff_lib::{
     global_treemap::{TreemapLayout, ATLAS_HEIGHT, ATLAS_WIDTH},
     import::{self, JobControl},
     store::{self, Comparison},
     types::{
-        ChartMode, FullTreemapData, Metric, NodeKind, Result, Status, TreemapHit, TreemapRect,
+        ChartMode, FullTreemapData, Metric, NodeId, NodeKind, Result, Status, TreemapHit,
+        TreemapRect,
     },
 };
 // Tests explicitly retain requested layouts to compare independently owned views.
@@ -39,13 +44,17 @@ impl TestComparison {
             depth,
         );
         let mut layouts = self.layouts.borrow_mut();
-        if !layouts.contains_key(&key) {
-            layouts.insert(
-                key,
-                TreemapLayout::build(&self.data, metric, mode, depth, &JobControl::default())?,
-            );
-        }
-        f(&layouts[&key])
+        let layout = match layouts.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(TreemapLayout::build(
+                &self.data,
+                metric,
+                mode,
+                depth,
+                &JobControl::default(),
+            )?),
+        };
+        f(layout)
     }
 }
 fn request_frame(
@@ -60,7 +69,7 @@ fn request_bounds(
     c: &TestComparison,
     metric: Metric,
     mode: ChartMode,
-    id: &str,
+    id: NodeId,
     depth: u32,
 ) -> Result<Option<TreemapRect>> {
     c.with_layout(metric, mode, depth, |layout| layout.get_bounds(c, id))
@@ -91,19 +100,18 @@ fn build(before: &str, after: &str) -> (tempfile::TempDir, TestComparison) {
         },
     )
 }
-fn node(c: &Comparison, path: &str) -> String {
+fn node(c: &Comparison, path: &str) -> NodeId {
     let normalized = import::normalize(path).0;
-    let id = (1..=c.nodes.len() as u32)
+    (1..=c.nodes.len() as u32)
         .find(|id| c.canonical_path(*id) == normalized)
-        .unwrap();
-    format!("n{id}")
+        .unwrap()
 }
 // Expected leaves come from snapshot records; geometry is observed via public methods.
 fn file_rects(
     c: &TestComparison,
     metric: Metric,
     mode: ChartMode,
-) -> Vec<(i64, f64, f64, f64, f64, i64)> {
+) -> Vec<(NodeId, f64, f64, f64, f64, u64)> {
     let side = usize::from(matches!(mode, ChartMode::After));
     (1..=c.nodes.len() as u32)
         .filter_map(|id| {
@@ -118,10 +126,8 @@ fn file_rects(
             {
                 return None;
             }
-            let b = request_bounds(c, metric, mode, &format!("n{id}"), 0)
-                .unwrap()
-                .unwrap();
-            Some((id as i64, b.x, b.y, b.width, b.height, weight as i64))
+            let b = request_bounds(c, metric, mode, id, 0).unwrap().unwrap();
+            Some((id, b.x, b.y, b.width, b.height, weight))
         })
         .collect()
 }
@@ -149,7 +155,7 @@ fn appending_other_views_preserves_precise_hits_in_existing_maps() {
         for mode in [ChartMode::After, ChartMode::Before, ChartMode::Delta] {
             for i in [0, 19, 300, 700, 1026] {
                 let id = node(&c, &format!("C:\\file{i}.bin"));
-                let r = request_bounds(&c, metric, mode, &id, 0).unwrap().unwrap();
+                let r = request_bounds(&c, metric, mode, id, 0).unwrap().unwrap();
                 let hit = request_hit(
                     &c,
                     metric,
@@ -176,13 +182,13 @@ fn sparse_opposite_snapshot_children_keep_the_real_file_ancestor_and_all_leaves(
         (ChartMode::After, "C:\\swap\\child.bin"),
     ] {
         let frame = request_frame(&c, Metric::Size, mode, 0).unwrap();
-        assert_eq!(frame.weight_total, "12");
+        assert_eq!(frame.weight_total, 12);
         assert_eq!(
             (frame.visible_file_count, frame.rendered_block_count),
             (1, 1)
         );
         let id = node(&c, path);
-        let rect = request_bounds(&c, Metric::Size, mode, &id, 0)
+        let rect = request_bounds(&c, Metric::Size, mode, id, 0)
             .unwrap()
             .unwrap();
         let hit = request_hit(
@@ -200,15 +206,11 @@ fn sparse_opposite_snapshot_children_keep_the_real_file_ancestor_and_all_leaves(
     }
     let d = request_frame(&c, Metric::Size, ChartMode::Delta, 0).unwrap();
     assert_eq!(
-        (
-            d.weight_total.as_str(),
-            d.visible_file_count,
-            d.rendered_block_count
-        ),
-        ("24", 2, 2)
+        (d.weight_total, d.visible_file_count, d.rendered_block_count),
+        (24, 2, 2)
     );
     let child = node(&c, "C:\\swap\\child.bin");
-    let rect = request_bounds(&c, Metric::Size, ChartMode::Delta, &child, 0)
+    let rect = request_bounds(&c, Metric::Size, ChartMode::Delta, child, 0)
         .unwrap()
         .unwrap();
     let hit = request_hit(
@@ -221,26 +223,19 @@ fn sparse_opposite_snapshot_children_keep_the_real_file_ancestor_and_all_leaves(
     )
     .unwrap()
     .unwrap();
-    assert_eq!(
-        (
-            hit.node_id.as_str(),
-            hit.weight.as_str(),
-            hit.value.as_str()
-        ),
-        (child.as_str(), "12", "12")
-    );
+    assert_eq!((hit.node_id, hit.weight, hit.value), (child, 12, 12));
     // A file-only union parent is structural, not an exported directory.
     // Depth one must not invent a directory header or hide its opposite-side child.
     let limited = request_frame(&c, Metric::Size, ChartMode::Delta, 1).unwrap();
     assert_eq!(
-        (limited.weight_total.as_str(), limited.rendered_block_count),
-        ("24", 2)
+        (limited.weight_total, limited.rendered_block_count),
+        (24, 2)
     );
     assert!(limited
         .labels
         .iter()
         .all(|label| label.kind == NodeKind::File));
-    let rect = request_bounds(&c, Metric::Size, ChartMode::Delta, &child, 1)
+    let rect = request_bounds(&c, Metric::Size, ChartMode::Delta, child, 1)
         .unwrap()
         .unwrap();
     let hit = request_hit(
@@ -271,12 +266,12 @@ fn nested_directory_headers_select_real_ancestors_without_occluding_files() {
         ),
         (6, 6, 6)
     );
-    assert_eq!(frame.weight_total, "240");
+    assert_eq!(frame.weight_total, 240);
     for (path, weight) in [
-        ("C:\\r", "240"),
-        ("C:\\r\\A", "100"),
-        ("C:\\r\\A\\sub", "80"),
-        ("C:\\r\\B", "120"),
+        ("C:\\r", 240),
+        ("C:\\r\\A", 100),
+        ("C:\\r\\A\\sub", 80),
+        ("C:\\r\\B", 120),
     ] {
         let id = node(&c, path);
         let label = frame
@@ -310,7 +305,7 @@ fn nested_directory_headers_select_real_ancestors_without_occluding_files() {
         "C:\\r\\B\\small.jpg",
     ] {
         let id = node(&c, path);
-        let r = request_bounds(&c, Metric::Size, ChartMode::Before, &id, 0)
+        let r = request_bounds(&c, Metric::Size, ChartMode::Before, id, 0)
             .unwrap()
             .unwrap();
         assert!(r.width > 0.0 && r.height > 0.0);
@@ -351,7 +346,7 @@ fn nested_directory_headers_select_real_ancestors_without_occluding_files() {
     .unwrap()
     .unwrap();
     assert!(hit.collapsed);
-    assert_eq!((hit.node_id, hit.weight), (node(&c, "C:\\r"), "240".into()));
+    assert_eq!((hit.node_id, hit.weight), (node(&c, "C:\\r"), 240));
 }
 
 #[test]
@@ -369,14 +364,14 @@ fn unlimited_deep_chain_keeps_the_leaf_after_title_space_becomes_unreadable() {
     let (_dir, c) = build(&csv, &csv);
     let frame = request_frame(&c, Metric::Size, ChartMode::After, 0).unwrap();
     assert_eq!((frame.file_count, frame.rendered_block_count), (1, 1));
-    assert_eq!(frame.weight_total, "1");
+    assert_eq!(frame.weight_total, 1);
     let labels = frame
         .labels
         .iter()
         .filter(|l| l.kind == NodeKind::Directory)
         .count();
     assert!(labels > 1 && labels < 81);
-    let bounds = request_bounds(&c, Metric::Size, ChartMode::After, &node(&c, &file), 0)
+    let bounds = request_bounds(&c, Metric::Size, ChartMode::After, node(&c, &file), 0)
         .unwrap()
         .unwrap();
     assert!(bounds.width > 0.0 && bounds.height > 0.0);
@@ -413,7 +408,7 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
             ChartMode::Before,
             607,
             606,
-            9007199254741670i64,
+            9007199254741670u64,
         ),
         (Metric::Size, ChartMode::After, 607, 606, 9007199254742269),
         (Metric::Size, ChartMode::Delta, 609, 605, 675),
@@ -439,12 +434,12 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
             (frame.file_count, frame.visible_file_count),
             (files, visible)
         );
-        assert_eq!(frame.weight_total, weight.to_string());
+        assert_eq!(frame.weight_total, weight);
         assert!(frame.labels.len() <= 320);
         if matches!(mode, ChartMode::Delta) {
             for i in [0, 317, 599] {
                 let id = node(&c, &format!("C:\\root\\f{i:04}.x{i}"));
-                let r = request_bounds(&c, metric, mode, &id, 0).unwrap().unwrap();
+                let r = request_bounds(&c, metric, mode, id, 0).unwrap().unwrap();
                 let hit = request_hit(
                     &c,
                     metric,
@@ -458,11 +453,7 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
                 assert_eq!(hit.node_id, id);
                 assert_eq!(
                     hit.weight,
-                    if matches!(metric, Metric::Size) {
-                        "1"
-                    } else {
-                        "2"
-                    }
+                    if matches!(metric, Metric::Size) { 1 } else { 2 }
                 );
             }
             continue;
@@ -470,7 +461,7 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
         let rects = file_rects(&c, metric, mode);
         assert_eq!(rects.len() as u64, visible);
         if !matches!(mode, ChartMode::Delta) {
-            assert_eq!(rects.iter().map(|r| r.5).sum::<i64>(), weight);
+            assert_eq!(rects.iter().map(|r| r.5).sum::<u64>(), weight);
         }
         for &(id, x, y, w, h, file_weight) in &rects {
             assert!(w > 0.0 && h > 0.0, "positive file lost area: {id}");
@@ -481,23 +472,24 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
                 let hit = request_hit(&c, metric, mode, x + w * 0.5, y + h * 0.5, 0)
                     .unwrap()
                     .unwrap();
-                assert_eq!(hit.node_id, format!("n{id}"));
-                assert_eq!(hit.weight, file_weight.to_string());
+                assert_eq!(hit.node_id, id);
+                assert_eq!(hit.weight, file_weight);
             }
         }
         // Header/gutter space is decoration. Proportions remain exact within
         // each parent content area rather than the entire image rectangle.
         for &(id, x, y, w, h, file_weight) in &rects {
-            let parent = c.node(id as u32).parent;
-            let parent = if parent == 0 { None } else { Some(parent) };
-            if let Some(parent) = parent {
-                let pid = format!("n{parent}");
-                let p = request_bounds(&c, metric, mode, &pid, 0).unwrap().unwrap();
+            let parent = c.node(id).parent;
+            if parent != 0 {
+                let p = request_bounds(&c, metric, mode, parent, 0)
+                    .unwrap()
+                    .unwrap();
                 let header = frame
                     .labels
                     .iter()
                     .find(|l| {
-                        l.node_id == pid && l.kind == wiztree_diff_lib::types::NodeKind::Directory
+                        l.node_id == parent
+                            && l.kind == wiztree_diff_lib::types::NodeKind::Directory
                     })
                     .map_or(0.0, |l| l.height);
                 let side = if matches!(mode, ChartMode::After) {
@@ -550,12 +542,8 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
     }
     let delta = request_frame(&c, Metric::Size, ChartMode::Delta, 0).unwrap();
     assert_eq!(
-        (
-            &delta.positive_total,
-            &delta.negative_total,
-            &delta.net_delta
-        ),
-        (&"637".to_owned(), &"38".to_owned(), &"599".to_owned())
+        (delta.positive_total, delta.negative_total, delta.net_delta),
+        (637, 38, 599)
     );
     let allocated = request_frame(&c, Metric::Allocated, ChartMode::Delta, 0).unwrap();
     assert_eq!(
@@ -564,11 +552,11 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
             allocated.negative_total,
             allocated.net_delta
         ),
-        ("1244".into(), "40".into(), "1204".into())
+        (1244, 40, 1204)
     );
     let orphan = node(&c, "C:\\root\\gap\\lost.py");
     assert_eq!(
-        wiztree_diff_lib::diff::get_details(&c, &orphan)
+        wiztree_diff_lib::diff::get_details(&c, orphan)
             .unwrap()
             .parent_id,
         None
@@ -577,7 +565,7 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
         &c,
         Metric::Size,
         ChartMode::After,
-        &node(&c, "C:\\root\\zero"),
+        node(&c, "C:\\root\\zero"),
         0
     )
     .unwrap()
@@ -586,7 +574,7 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
         &c,
         Metric::Allocated,
         ChartMode::After,
-        &node(&c, "C:\\root\\zero"),
+        node(&c, "C:\\root\\zero"),
         0
     )
     .unwrap()
@@ -605,13 +593,13 @@ fn unlimited_global_baseline_views_preserve_integer_totals_hierarchy_and_ownersh
         );
     }
     assert_eq!(
-        request_bounds(&c, Metric::Size, ChartMode::After, "bad", 0)
+        request_bounds(&c, Metric::Size, ChartMode::After, 0, 0)
             .unwrap_err()
             .code,
         "INVALID_NODE"
     );
     assert_eq!(
-        request_bounds(&c, Metric::Size, ChartMode::After, "n99999999", 0)
+        request_bounds(&c, Metric::Size, ChartMode::After, u32::MAX, 0)
             .unwrap_err()
             .code,
         "INVALID_NODE"
@@ -626,15 +614,15 @@ fn zero_and_empty_frames_keep_counts_and_exported_directory_values_without_fake_
         for mode in [ChartMode::Before, ChartMode::After, ChartMode::Delta] {
             let f = request_frame(&c, metric, mode, 0).unwrap();
             assert_eq!((f.file_count, f.visible_file_count), (1, 0));
-            assert_eq!(f.weight_total, "0");
+            assert_eq!(f.weight_total, 0);
             assert!(request_hit(&c, metric, mode, 0.5, 0.5, 0)
                 .unwrap()
                 .is_none());
             let exported = match mode {
-                ChartMode::Delta => "0",
+                ChartMode::Delta => 0,
                 _ => match metric {
-                    Metric::Size => "123",
-                    Metric::Allocated => "456",
+                    Metric::Size => 123,
+                    Metric::Allocated => 456,
                 },
             };
             assert_eq!(f.exported_total, exported);
@@ -652,11 +640,11 @@ fn equal_siblings_have_deterministic_shared_edge_and_outer_edge_hits() {
     let edge = request_hit(&c, Metric::Size, ChartMode::After, right.1, 0.5, 0)
         .unwrap()
         .unwrap();
-    assert_eq!(edge.node_id, format!("n{}", right.0));
+    assert_eq!(edge.node_id, right.0);
     let outer = request_hit(&c, Metric::Size, ChartMode::After, 1.0, 1.0, 0)
         .unwrap()
         .unwrap();
-    assert_eq!(outer.node_id, format!("n{}", right.0));
+    assert_eq!(outer.node_id, right.0);
 }
 
 #[test]
@@ -717,11 +705,11 @@ fn hundred_thousand_actual_parents_and_sparse_roots_are_not_sampled_or_capped() 
             assert_eq!(
                 f.weight_total,
                 if matches!(mode, ChartMode::Delta) {
-                    "0"
+                    0
                 } else if matches!(metric, Metric::Size) {
-                    "100001"
+                    100001
                 } else {
-                    "200002"
+                    200002
                 }
             );
         }
@@ -730,7 +718,7 @@ fn hundred_thousand_actual_parents_and_sparse_roots_are_not_sampled_or_capped() 
     assert_eq!(frame.rendered_block_count, 100001);
     for i in [0, 50000, 100000] {
         let id = node(&c, &format!("C:\\actual{i}\\f.bin"));
-        let r = request_bounds(&c, Metric::Size, ChartMode::After, &id, 0)
+        let r = request_bounds(&c, Metric::Size, ChartMode::After, id, 0)
             .unwrap()
             .unwrap();
         let hit = request_hit(
@@ -778,7 +766,7 @@ fn active_job_cancellation_leaves_owned_layout_unchanged() {
     assert_eq!(unchanged.rgba, initial.rgba);
     assert_eq!(unchanged.file_count, 10000);
     assert_eq!(unchanged.rendered_block_count, 10000);
-    assert_eq!(unchanged.weight_total, "10000");
+    assert_eq!(unchanged.weight_total, 10000);
 }
 
 fn rect_tuple(r: &wiztree_diff_lib::types::TreemapRect) -> (f64, f64, f64, f64) {
@@ -805,20 +793,12 @@ fn real_rust_depth_smoke_preserves_all_leaf_areas_and_cancelling_descendant_mark
             assert_eq!((delta.file_count, delta.visible_file_count), (6, 3));
             assert_eq!(delta.added_file_count, 1);
             assert_eq!(
-                (
-                    before.weight_total.as_str(),
-                    delta.weight_total.as_str(),
-                    after.weight_total.as_str()
-                ),
-                ("100", "40", "100")
+                (before.weight_total, delta.weight_total, after.weight_total),
+                (100, 40, 100)
             );
             assert_eq!(
-                (
-                    delta.positive_total.as_str(),
-                    delta.negative_total.as_str(),
-                    delta.net_delta.as_str()
-                ),
-                ("20", "20", "0")
+                (delta.positive_total, delta.negative_total, delta.net_delta),
+                (20, 20, 0)
             );
             assert_eq!(
                 before.rendered_block_count,
@@ -837,10 +817,10 @@ fn real_rust_depth_smoke_preserves_all_leaf_areas_and_cancelling_descendant_mark
                 "C:\\deep\\export\\sub\\deep\\more\\keep.mp3",
             ] {
                 let id = node(&c, path);
-                assert!(request_bounds(&c, metric, ChartMode::Before, &id, depth)
+                assert!(request_bounds(&c, metric, ChartMode::Before, id, depth)
                     .unwrap()
                     .is_some());
-                let d = request_bounds(&c, metric, ChartMode::Delta, &id, depth).unwrap();
+                let d = request_bounds(&c, metric, ChartMode::Delta, id, depth).unwrap();
                 if path.ends_with("grow.txt") || path.ends_with("removed.bin") {
                     let r = d.unwrap();
                     assert!(r.width * r.height > 0.0);
@@ -848,7 +828,7 @@ fn real_rust_depth_smoke_preserves_all_leaf_areas_and_cancelling_descendant_mark
                     assert!(d.is_none());
                 }
             }
-            let highlight = request_bounds(&c, metric, ChartMode::Delta, &hidden, depth)
+            let highlight = request_bounds(&c, metric, ChartMode::Delta, hidden, depth)
                 .unwrap()
                 .unwrap();
             if depth != 0 {
@@ -856,7 +836,7 @@ fn real_rust_depth_smoke_preserves_all_leaf_areas_and_cancelling_descendant_mark
                     &c,
                     metric,
                     ChartMode::Delta,
-                    if depth == 1 { &root } else { &deep },
+                    if depth == 1 { root } else { deep },
                     depth,
                 )
                 .unwrap()
@@ -872,21 +852,14 @@ fn real_rust_depth_smoke_preserves_all_leaf_areas_and_cancelling_descendant_mark
                 )
                 .unwrap()
                 .unwrap();
-                assert_eq!(
-                    hit.node_id,
-                    if depth == 1 {
-                        root.clone()
-                    } else {
-                        deep.clone()
-                    }
-                );
+                assert_eq!(hit.node_id, if depth == 1 { root } else { deep });
                 assert_eq!(hit.kind, wiztree_diff_lib::types::NodeKind::Directory);
                 assert!(hit.collapsed);
                 assert_eq!(hit.status, Status::Modified);
-                assert_eq!(hit.value, "0");
+                assert_eq!(hit.value, 0);
                 let rgba = &delta.rgba;
                 for rgb in [[35, 148, 107], [218, 83, 97], [225, 183, 80]] {
-                    assert!(rgba.chunks_exact(4).any(|p| p[..3] == rgb));
+                    assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[..3] == rgb));
                 }
             } else {
                 let hit = request_hit(
@@ -923,16 +896,16 @@ fn unchanged_self_comparison_has_no_delta_blocks_or_hits_at_any_depth() {
                 ),
                 (2, 0, 0)
             );
-            assert_eq!(delta.weight_total, "0");
-            assert_eq!(delta.net_delta, "0");
+            assert_eq!(delta.weight_total, 0);
+            assert_eq!(delta.net_delta, 0);
             assert!(delta.labels.is_empty());
             let rgba = &delta.rgba;
-            assert!(rgba.chunks_exact(4).all(|p| p == &rgba[..4]));
+            assert!(rgba.as_chunks::<4>().0.iter().all(|p| p == &rgba[..4]));
             assert_ne!(before.rgba, delta.rgba);
-            let r = request_bounds(&c, metric, ChartMode::Before, &id, depth)
+            let r = request_bounds(&c, metric, ChartMode::Before, id, depth)
                 .unwrap()
                 .unwrap();
-            assert!(request_bounds(&c, metric, ChartMode::Delta, &id, depth)
+            assert!(request_bounds(&c, metric, ChartMode::Delta, id, depth)
                 .unwrap()
                 .is_none());
             assert!(request_hit(
@@ -960,11 +933,11 @@ fn new_only_additions_receive_their_own_delta_area_even_without_before_roots() {
     let (_dir, c) = build(&b, &a);
     for depth in [1, 3, 0] {
         let d = request_frame(&c, Metric::Size, ChartMode::Delta, depth).unwrap();
-        assert_eq!(d.weight_total, "22");
+        assert_eq!(d.weight_total, 22);
         assert_eq!(d.added_file_count, 21);
         for path in ["C:\\r\\new.txt", "Z:\\new0.bin", "Z:\\new19.bin"] {
             let id = node(&c, path);
-            let rect = request_bounds(&c, Metric::Size, ChartMode::Delta, &id, depth)
+            let rect = request_bounds(&c, Metric::Size, ChartMode::Delta, id, depth)
                 .unwrap()
                 .unwrap();
             let hit = request_hit(
@@ -985,14 +958,14 @@ fn new_only_additions_receive_their_own_delta_area_even_without_before_roots() {
     let empty_before = format!("{h}Y:\\empty\\,0,0\n");
     let (_dir, c) = build(&empty_before, &a);
     let d = request_frame(&c, Metric::Size, ChartMode::Delta, 1).unwrap();
-    assert_eq!(d.weight_total, "32");
+    assert_eq!(d.weight_total, 32);
     assert_eq!(d.rendered_block_count, 21);
     assert_eq!(d.added_file_count, 22);
     assert!(request_bounds(
         &c,
         Metric::Size,
         ChartMode::Delta,
-        &node(&c, "Z:\\new0.bin"),
+        node(&c, "Z:\\new0.bin"),
         1
     )
     .unwrap()
@@ -1006,7 +979,7 @@ fn type_changes_keep_both_removed_and_added_leaves_in_delta() {
     let (_dir, c) = build(b, a);
     for depth in [3, 0] {
         let d = request_frame(&c, Metric::Size, ChartMode::Delta, depth).unwrap();
-        assert_eq!(d.weight_total, "40");
+        assert_eq!(d.weight_total, 40);
         assert_eq!(d.rendered_block_count, 4);
         let swap = node(&c, "C:\\r\\swap");
         let header = d
@@ -1032,16 +1005,16 @@ fn type_changes_keep_both_removed_and_added_leaves_in_delta() {
                 swap,
                 Status::TypeChanged,
                 wiztree_diff_lib::types::NodeKind::Directory,
-                "24".into(),
-                "0".into()
+                24,
+                0
             )
         );
         for (path, value) in [
-            ("C:\\r\\swap\\child.txt", "12"),
-            ("C:\\r\\reverse\\child.bin", "-8"),
+            ("C:\\r\\swap\\child.txt", 12),
+            ("C:\\r\\reverse\\child.bin", -8),
         ] {
             let id = node(&c, path);
-            let r = request_bounds(&c, Metric::Size, ChartMode::Delta, &id, depth)
+            let r = request_bounds(&c, Metric::Size, ChartMode::Delta, id, depth)
                 .unwrap()
                 .unwrap();
             let hit = request_hit(
@@ -1054,12 +1027,12 @@ fn type_changes_keep_both_removed_and_added_leaves_in_delta() {
             )
             .unwrap()
             .unwrap();
-            assert_eq!((hit.node_id, hit.value), (id, value.into()));
+            assert_eq!((hit.node_id, hit.value), (id, value));
         }
         let before_child = node(&c, "C:\\r\\reverse\\child.bin");
         let after = request_frame(&c, Metric::Size, ChartMode::After, depth).unwrap();
         assert_eq!(after.rendered_block_count, 2);
-        let child = request_bounds(&c, Metric::Size, ChartMode::After, &before_child, depth)
+        let child = request_bounds(&c, Metric::Size, ChartMode::After, before_child, depth)
             .unwrap()
             .unwrap();
         let hit = request_hit(
@@ -1092,17 +1065,17 @@ fn switching_modes_keeps_every_subpixel_hit_and_published_frames_read_only() {
         }
         for i in 0..1030 {
             let id = node(&c, &format!("C:\\tiny{i}.bin"));
-            let b = request_bounds(&c, metric, ChartMode::Before, &id, 0)
+            let b = request_bounds(&c, metric, ChartMode::Before, id, 0)
                 .unwrap()
                 .unwrap();
             assert!(b.width > 0.0 && b.height > 0.0);
             assert!(b.width * (ATLAS_WIDTH as f64) < 1.0 || b.height * (ATLAS_HEIGHT as f64) < 1.0);
-            let d = request_bounds(&c, metric, ChartMode::Delta, &id, 0)
+            let d = request_bounds(&c, metric, ChartMode::Delta, id, 0)
                 .unwrap()
                 .unwrap();
             assert_eq!(rect_tuple(&b), rect_tuple(&d));
             for mode in [ChartMode::Before, ChartMode::Delta, ChartMode::After] {
-                let r = request_bounds(&c, metric, mode, &id, 0).unwrap().unwrap();
+                let r = request_bounds(&c, metric, mode, id, 0).unwrap().unwrap();
                 let hit = request_hit(
                     &c,
                     metric,
@@ -1135,7 +1108,7 @@ fn revisiting_depths_preserves_exact_frames_and_mode_bounds() {
         let d = request_frame(&c, Metric::Size, ChartMode::Delta, depth).unwrap();
         let a = request_frame(&c, Metric::Size, ChartMode::After, depth).unwrap();
         assert_eq!((b.file_count, b.visible_file_count), (3, 3));
-        assert_eq!(b.weight_total, "100");
+        assert_eq!(b.weight_total, 100);
         assert_eq!(
             b.rendered_block_count,
             match depth {
@@ -1148,24 +1121,22 @@ fn revisiting_depths_preserves_exact_frames_and_mode_bounds() {
         assert!(d.labels.is_empty());
         assert_ne!(b.rgba, d.rgba);
         assert_eq!(b.rgba, a.rgba);
-        let bounds = request_bounds(&c, Metric::Size, ChartMode::Before, &id, depth)
+        let bounds = request_bounds(&c, Metric::Size, ChartMode::Before, id, depth)
             .unwrap()
             .unwrap();
         assert!(
-            request_bounds(&c, Metric::Size, ChartMode::Delta, &id, depth)
+            request_bounds(&c, Metric::Size, ChartMode::Delta, id, depth)
                 .unwrap()
                 .is_none()
         );
-        for mode in [ChartMode::After] {
-            assert_eq!(
-                rect_tuple(&bounds),
-                rect_tuple(
-                    &request_bounds(&c, Metric::Size, mode, &id, depth)
-                        .unwrap()
-                        .unwrap()
-                )
-            );
-        }
+        assert_eq!(
+            rect_tuple(&bounds),
+            rect_tuple(
+                &request_bounds(&c, Metric::Size, ChartMode::After, id, depth)
+                    .unwrap()
+                    .unwrap()
+            )
+        );
     }
 }
 
@@ -1208,20 +1179,17 @@ fn unchanged_nested_files_reposition_correctly_when_ancestor_area_and_headers_ch
     for metric in [Metric::Size, Metric::Allocated] {
         let old = request_frame(&c, metric, ChartMode::Before, 0).unwrap();
         let current = request_frame(&c, metric, ChartMode::After, 0).unwrap();
-        assert_eq!(
-            (old.weight_total.as_str(), current.weight_total.as_str()),
-            ("5100", "600")
-        );
+        assert_eq!((old.weight_total, current.weight_total), (5100, 600));
         assert!(!old.labels.iter().any(|l| l.node_id == sub));
         let title = current.labels.iter().find(|l| l.node_id == sub).unwrap();
-        let ar = request_bounds(&c, metric, ChartMode::After, &a, 0)
+        let ar = request_bounds(&c, metric, ChartMode::After, a, 0)
             .unwrap()
             .unwrap();
-        let br = request_bounds(&c, metric, ChartMode::After, &b, 0)
+        let br = request_bounds(&c, metric, ChartMode::After, b, 0)
             .unwrap()
             .unwrap();
         assert!((ar.width * ar.height / (br.width * br.height) - 2.0 / 3.0).abs() < 1e-12);
-        for (id, rect, weight) in [(&a, &ar, "40"), (&b, &br, "60")] {
+        for (id, rect, weight) in [(a, &ar, 40), (b, &br, 60)] {
             assert!(rect.y >= title.y + title.height - 1e-12);
             let hit = request_hit(
                 &c,
@@ -1233,16 +1201,16 @@ fn unchanged_nested_files_reposition_correctly_when_ancestor_area_and_headers_ch
             )
             .unwrap()
             .unwrap();
-            assert_eq!(&hit.node_id, id);
+            assert_eq!(hit.node_id, id);
             assert_eq!(hit.weight, weight);
             let previous = request_bounds(&c, metric, ChartMode::Before, id, 0)
                 .unwrap()
                 .unwrap();
             assert_ne!(rect_tuple(rect), rect_tuple(&previous));
-            let old_parent = request_bounds(&c, metric, ChartMode::Before, &sub, 0)
+            let old_parent = request_bounds(&c, metric, ChartMode::Before, sub, 0)
                 .unwrap()
                 .unwrap();
-            let new_parent = request_bounds(&c, metric, ChartMode::After, &sub, 0)
+            let new_parent = request_bounds(&c, metric, ChartMode::After, sub, 0)
                 .unwrap()
                 .unwrap();
             let old_header = old
@@ -1298,18 +1266,18 @@ fn delta_reflows_growth_shrink_additions_and_removals_to_fill_the_atlas() {
     for (metric, total, positive, negative, net, changes) in [
         (
             Metric::Size,
-            80i64,
-            50i64,
-            30i64,
-            20i64,
+            80u64,
+            50u64,
+            30u64,
+            20i128,
             [10i64, -10, -20, 40],
         ),
         (
             Metric::Allocated,
-            110i64,
-            60i64,
-            50i64,
-            10i64,
+            110u64,
+            60u64,
+            50u64,
+            10i128,
             [20i64, -30, -20, 40],
         ),
     ] {
@@ -1325,15 +1293,10 @@ fn delta_reflows_growth_shrink_additions_and_removals_to_fill_the_atlas() {
                 d.negative_total,
                 d.net_delta
             ),
-            (
-                total.to_string(),
-                positive.to_string(),
-                negative.to_string(),
-                net.to_string()
-            )
+            (total, positive, negative, net)
         );
         assert!(!d.labels.iter().any(|l| l.node_id == same));
-        assert!(request_bounds(&c, metric, ChartMode::Delta, &same, 0)
+        assert!(request_bounds(&c, metric, ChartMode::Delta, same, 0)
             .unwrap()
             .is_none());
         let mut area = 0.0;
@@ -1347,10 +1310,10 @@ fn delta_reflows_growth_shrink_additions_and_removals_to_fill_the_atlas() {
         .zip(changes)
         {
             let id = node(&c, path);
-            let rect = request_bounds(&c, metric, ChartMode::Delta, &id, 0)
+            let rect = request_bounds(&c, metric, ChartMode::Delta, id, 0)
                 .unwrap()
                 .unwrap();
-            let weight = change.abs();
+            let weight = change.unsigned_abs();
             let expected = weight as f64 / total as f64;
             assert!((rect.width * rect.height - expected).abs() < 1e-12);
             area += rect.width * rect.height;
@@ -1366,7 +1329,7 @@ fn delta_reflows_growth_shrink_additions_and_removals_to_fill_the_atlas() {
             .unwrap();
             assert_eq!(
                 (hit.node_id, hit.path, hit.weight, hit.value),
-                (id, path.to_owned(), weight.to_string(), change.to_string())
+                (id, path.to_owned(), weight, i128::from(change))
             );
         }
         assert!((area - 1.0).abs() < 1e-12);
@@ -1387,19 +1350,19 @@ fn cancelling_directory_changes_keep_gross_area_at_collapsed_and_full_depth() {
             let f = request_frame(&c, metric, ChartMode::Delta, depth).unwrap();
             assert_eq!(
                 (
-                    f.weight_total.as_str(),
-                    f.positive_total.as_str(),
-                    f.negative_total.as_str(),
-                    f.net_delta.as_str()
+                    f.weight_total,
+                    f.positive_total,
+                    f.negative_total,
+                    f.net_delta
                 ),
-                ("20", "10", "10", "0")
+                (20, 10, 10, 0)
             );
             assert_eq!((f.file_count, f.visible_file_count), (3, 2));
             assert_eq!(f.rendered_block_count, if depth == 1 { 1 } else { 2 });
-            assert!(request_bounds(&c, metric, ChartMode::Delta, &stable, depth)
+            assert!(request_bounds(&c, metric, ChartMode::Delta, stable, depth)
                 .unwrap()
                 .is_none());
-            let r = request_bounds(&c, metric, ChartMode::Delta, &root, depth)
+            let r = request_bounds(&c, metric, ChartMode::Delta, root, depth)
                 .unwrap()
                 .unwrap();
             assert!((r.width * r.height - 1.0).abs() < 1e-12);
@@ -1407,10 +1370,7 @@ fn cancelling_directory_changes_keep_gross_area_at_collapsed_and_full_depth() {
                 let hit = request_hit(&c, metric, ChartMode::Delta, 0.5, 0.5, depth)
                     .unwrap()
                     .unwrap();
-                assert_eq!(
-                    (hit.weight.as_str(), hit.value.as_str(), hit.collapsed),
-                    ("20", "0", true)
-                );
+                assert_eq!((hit.weight, hit.value, hit.collapsed), (20, 0, true));
             }
         }
     }
@@ -1426,25 +1386,25 @@ fn delta_area_uses_only_the_selected_metric() {
     let size = request_frame(&c, Metric::Size, ChartMode::Delta, 0).unwrap();
     assert_eq!(
         (
-            size.weight_total.as_str(),
+            size.weight_total,
             size.visible_file_count,
             size.rendered_block_count
         ),
-        ("0", 0, 0)
+        (0, 0, 0)
     );
-    assert!(request_bounds(&c, Metric::Size, ChartMode::Delta, &id, 0)
+    assert!(request_bounds(&c, Metric::Size, ChartMode::Delta, id, 0)
         .unwrap()
         .is_none());
     let allocated = request_frame(&c, Metric::Allocated, ChartMode::Delta, 0).unwrap();
     assert_eq!(
         (
-            allocated.weight_total.as_str(),
+            allocated.weight_total,
             allocated.visible_file_count,
             allocated.rendered_block_count
         ),
-        ("10", 1, 1)
+        (10, 1, 1)
     );
-    let rect = request_bounds(&c, Metric::Allocated, ChartMode::Delta, &id, 0)
+    let rect = request_bounds(&c, Metric::Allocated, ChartMode::Delta, id, 0)
         .unwrap()
         .unwrap();
     assert!((rect.width * rect.height - 1.0).abs() < 1e-12);
@@ -1462,8 +1422,8 @@ fn global_change_totals_are_exact_above_i64_for_every_mode_and_depth() {
     );
     for metric in [Metric::Size, Metric::Allocated] {
         let (positive, negative, net) = match metric {
-            Metric::Size => ((max - 2).to_string(), max.to_string(), "-2"),
-            Metric::Allocated => ("11".into(), "7".into(), "4"),
+            Metric::Size => ((max - 2) as u64, max as u64, -2),
+            Metric::Allocated => (11, 7, 4),
         };
         for mode in [ChartMode::Before, ChartMode::After, ChartMode::Delta] {
             for depth in [0, 1] {
@@ -1502,7 +1462,7 @@ fn independently_requested_layouts_are_read_only_and_bound_to_comparison() {
         }
     }
     let id = node(&c, "C:\\r\\a.txt");
-    let rect = layout.get_bounds(&c, &id).unwrap().unwrap();
+    let rect = layout.get_bounds(&c, id).unwrap().unwrap();
     assert_eq!(
         layout
             .hit_test(&c, rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
@@ -1527,7 +1487,7 @@ fn independently_requested_layouts_are_read_only_and_bound_to_comparison() {
         "STALE_COMPARISON"
     );
     assert_eq!(
-        layout.get_bounds(&stale, &id).unwrap_err().code,
+        layout.get_bounds(&stale, id).unwrap_err().code,
         "STALE_COMPARISON"
     );
     assert_eq!(

@@ -28,8 +28,17 @@ impl JobControl {
         }
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ImportPhase {
+    #[default]
+    Before,
+    After,
+    Finalizing,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Progress {
-    pub phase: &'static str,
+    pub phase: ImportPhase,
     pub bytes_read: u64,
     pub total_bytes: u64,
     pub rows: u64,
@@ -56,7 +65,7 @@ pub const COLUMNS: [&str; 17] = [
 ];
 
 /// Match exported Windows paths without consulting the filesystem.
-pub fn normalize(path: &str) -> (String, Option<String>, String, i64, String) {
+pub fn normalize(path: &str) -> (String, Option<String>, String, i64, NodeKind) {
     let mut buffers = PathBuffers::default();
     let (key, parent, name, depth, kind) = buffers.normalize(path);
     (
@@ -64,7 +73,7 @@ pub fn normalize(path: &str) -> (String, Option<String>, String, i64, String) {
         parent.map(str::to_owned),
         name.to_owned(),
         depth,
-        kind.to_owned(),
+        kind,
     )
 }
 
@@ -78,7 +87,7 @@ impl PathBuffers {
     fn normalize<'a>(
         &'a mut self,
         path: &'a str,
-    ) -> (&'a str, Option<&'a str>, &'a str, i64, &'static str) {
+    ) -> (&'a str, Option<&'a str>, &'a str, i64, NodeKind) {
         let raw = if path.contains('/') {
             self.raw.clear();
             for c in path.chars() {
@@ -89,9 +98,9 @@ impl PathBuffers {
             path
         };
         let kind = if raw.ends_with('\\') {
-            "directory"
+            NodeKind::Directory
         } else {
-            "file"
+            NodeKind::File
         };
         let trimmed = raw.trim_end_matches('\\');
         self.key.clear();
@@ -247,12 +256,7 @@ fn canonical_nonneg_i64<'a>(path: &Path, rec: u64, column: &str, v: &'a str) -> 
 }
 
 #[inline]
-fn canonical_nonneg_digits<'a>(
-    path: &Path,
-    rec: u64,
-    column: &str,
-    v: &'a str,
-) -> Result<&'a str> {
+fn canonical_nonneg_digits<'a>(path: &Path, rec: u64, column: &str, v: &'a str) -> Result<&'a str> {
     if !v.bytes().all(|b| b.is_ascii_digit()) {
         return Err(field_error(path, rec, column, "必须是非负十进制整数"));
     }
@@ -334,20 +338,11 @@ impl ParsedBatch {
     }
 }
 
+#[derive(Default)]
 struct HeaderSpec {
     positions: [Option<usize>; 17],
     width: Option<usize>,
     description: Option<String>,
-}
-
-impl Default for HeaderSpec {
-    fn default() -> Self {
-        Self {
-            positions: [None; 17],
-            width: None,
-            description: None,
-        }
-    }
 }
 
 fn parse_header_record(
@@ -446,11 +441,7 @@ fn parse_data_record<'a>(
         parent,
         name,
         depth: depth as u32,
-        kind: if kind == "file" {
-            NodeKind::File
-        } else {
-            NodeKind::Directory
-        },
+        kind,
         size,
         allocated,
         values,
@@ -568,7 +559,8 @@ impl ChunkReader {
                     continue;
                 }
                 if self.offset >= 3 && (self.state == 1 || self.state == 2) {
-                    let skipped = ordinary_prefix(&self.buf[self.pos..self.filled], self.state == 2);
+                    let skipped =
+                        ordinary_prefix(&self.buf[self.pos..self.filled], self.state == 2);
                     if skipped != 0 {
                         self.pos += skipped;
                         self.offset += skipped as u64;
@@ -649,16 +641,22 @@ impl ChunkReader {
     }
 }
 
+#[derive(Default)]
+struct ParserBuffers {
+    record: csv::StringRecord,
+    paths: PathBuffers,
+}
+
 fn parse_chunk_into_batch(
     path: &Path,
     header: &HeaderSpec,
     first_csv_record: u64,
     end_byte: u64,
     batch: &mut ParsedBatch,
-    record: &mut csv::StringRecord,
-    paths: &mut PathBuffers,
+    buffers: &mut ParserBuffers,
     control: &JobControl,
 ) -> Result<()> {
+    let ParserBuffers { record, paths } = buffers;
     batch.text.clear();
     batch.encoded.clear();
     batch.rows.clear();
@@ -674,7 +672,7 @@ fn parse_chunk_into_batch(
             .from_reader(chunk.as_slice());
         let mut local_rows = 0u64;
         loop {
-            if local_rows % 1024 == 0 {
+            if local_rows.is_multiple_of(1024) {
                 control.check()?;
             }
             let present = reader.read_record(record).map_err(|e| {
@@ -770,18 +768,15 @@ pub(crate) fn load_batched(
             .has_headers(false)
             .flexible(true)
             .from_reader(header_chunk.as_slice());
-        if csv_reader
-            .read_record(&mut header_record)
-            .map_err(|e| {
-                let mut error = source_error(
-                    path,
-                    ApiError::new("CSV_ERROR", format!("{e}；请导出 UTF-8 CSV")),
-                );
-                error.record = Some(first_csv_record + 1);
-                error.column = Some("CSV".into());
-                error
-            })?
-        {
+        if csv_reader.read_record(&mut header_record).map_err(|e| {
+            let mut error = source_error(
+                path,
+                ApiError::new("CSV_ERROR", format!("{e}；请导出 UTF-8 CSV")),
+            );
+            error.record = Some(first_csv_record + 1);
+            error.column = Some("CSV".into());
+            error
+        })? {
             parse_header_record(path, first_csv_record + 1, &header_record, &mut header)?;
         }
     }
@@ -793,15 +788,18 @@ pub(crate) fn load_batched(
     }
     reader.next_seq = 0;
 
-    let phase = if side == 0 { "before" } else { "after" };
+    let phase = if side == 0 {
+        ImportPhase::Before
+    } else {
+        ImportPhase::After
+    };
     let (mut rows, mut files, mut folders) = (0u64, 0u64, 0u64);
     let use_parallel = initial.len() >= PARALLEL_MIN_BYTES
         && std::thread::available_parallelism().map_or(1, |n| n.get()) >= 2;
 
     if !use_parallel {
         let mut batch = ParsedBatch::with_capacity();
-        let mut record = csv::StringRecord::new();
-        let mut paths = PathBuffers::default();
+        let mut buffers = ParserBuffers::default();
         while let Some((_, first_csv_record, end_byte)) =
             reader.next_chunk(path, &mut batch.chunk, false)?
         {
@@ -812,8 +810,7 @@ pub(crate) fn load_batched(
                 first_csv_record,
                 end_byte,
                 &mut batch,
-                &mut record,
-                &mut paths,
+                &mut buffers,
                 control,
             )?;
             consume_batch(&batch).map_err(|mut e| {
@@ -853,11 +850,9 @@ pub(crate) fn load_batched(
                 let stop = &stop;
                 let min_err_seq = &min_err_seq;
                 scope.spawn(move || {
-                    let mut record = csv::StringRecord::new();
-                    let mut paths = PathBuffers::default();
+                    let mut buffers = ParserBuffers::default();
                     loop {
-                        if stop.load(Ordering::Relaxed)
-                            || control.cancelled.load(Ordering::Relaxed)
+                        if stop.load(Ordering::Relaxed) || control.cancelled.load(Ordering::Relaxed)
                         {
                             break;
                         }
@@ -899,8 +894,7 @@ pub(crate) fn load_batched(
                                     first_csv_record,
                                     end_byte,
                                     &mut batch,
-                                    &mut record,
-                                    &mut paths,
+                                    &mut buffers,
                                     control,
                                 );
                                 match parsed {
@@ -995,11 +989,9 @@ pub(crate) fn load_batched(
         rows,
         files,
         folders,
-        roots: Vec::new(),
         root_count: 0,
-        roots_truncated: false,
-        size: "0".into(),
-        allocated: "0".into(),
+        size: 0,
+        allocated: 0,
     })
 }
 
@@ -1023,7 +1015,11 @@ pub fn load(
     let mut header = HeaderSpec::default();
     let (mut rows, mut files, mut folders) = (0u64, 0u64, 0u64);
     let mut paths = PathBuffers::default();
-    let phase = if side == 0 { "before" } else { "after" };
+    let phase = if side == 0 {
+        ImportPhase::Before
+    } else {
+        ImportPhase::After
+    };
     loop {
         let present = reader.read_record(&mut record).map_err(|e| {
             let mut error = source_error(
@@ -1101,11 +1097,9 @@ pub fn load(
         rows,
         files,
         folders,
-        roots: Vec::new(),
         root_count: 0,
-        roots_truncated: false,
-        size: "0".into(),
-        allocated: "0".into(),
+        size: 0,
+        allocated: 0,
     })
 }
 

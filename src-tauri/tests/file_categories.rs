@@ -75,12 +75,12 @@ C:\\r\\app.sveltex,16,16\n"
     let stats = file_categories::get_file_categories(&c).unwrap();
     let by_cat = |name: &str| {
         let item = stats.items.iter().find(|i| i.category == name).unwrap();
-        (item.before.size.as_str(), item.before.files)
+        (item.before.size, item.before.files)
     };
-    assert_eq!(by_cat("images"), ("22", 2)); // .png + 照片.JPG
-    assert_eq!(by_cat("text"), ("11", 1)); // .env.txt
-    assert_eq!(by_cat("code"), ("29", 2)); // file.kt + app.SVELTE
-    assert_eq!(by_cat("other"), ("29", 2)); // file.Kt + app.sveltex
+    assert_eq!(by_cat("images"), (22, 2)); // .png + 照片.JPG
+    assert_eq!(by_cat("text"), (11, 1)); // .env.txt
+    assert_eq!(by_cat("code"), (29, 2)); // file.kt + app.SVELTE
+    assert_eq!(by_cat("other"), (29, 2)); // file.Kt + app.sveltex
 }
 
 #[test]
@@ -100,42 +100,34 @@ fn global_actual_totals_preserve_hardlinks_orphans_and_readme_env() {
     );
     assert_eq!(
         (
-            &*stats.before.size,
-            &*stats.before.allocated,
+            stats.before.size,
+            stats.before.allocated,
             stats.before.files
         ),
-        ("248", "270", 13)
+        (248, 270, 13)
     );
     assert_eq!(
-        (
-            &*stats.after.size,
-            &*stats.after.allocated,
-            stats.after.files
-        ),
-        ("9", "12", 3)
+        (stats.after.size, stats.after.allocated, stats.after.files),
+        (9, 12, 3)
     );
     let expected = [
-        ("code", "20", "32", 2),
-        ("images", "0", "0", 1),
-        ("video", "29", "30", 1),
-        ("documents", "31", "32", 1),
-        ("archives", "37", "38", 1),
-        ("text", "31", "34", 3),
-        ("audio", "41", "42", 1),
-        ("other", "59", "62", 3),
+        ("code", 20, 32, 2),
+        ("images", 0, 0, 1),
+        ("video", 29, 30, 1),
+        ("documents", 31, 32, 1),
+        ("archives", 37, 38, 1),
+        ("text", 31, 34, 3),
+        ("audio", 41, 42, 1),
+        ("other", 59, 62, 3),
     ];
     for (category, size, allocated, files) in expected {
         let item = stats.items.iter().find(|i| i.category == category).unwrap();
         assert_eq!(
-            (
-                &*item.before.size,
-                &*item.before.allocated,
-                item.before.files
-            ),
+            (item.before.size, item.before.allocated, item.before.files),
             (size, allocated, files)
         );
     }
-    assert_eq!(stats.items[5].after.size, "4");
+    assert_eq!(stats.items[5].after.size, 4);
     for side in [SnapshotSide::Before, SnapshotSide::After] {
         let ext =
             file_extensions::list_extensions(&c, "categories", None, side, Metric::Size, None)
@@ -152,11 +144,11 @@ fn global_actual_totals_preserve_hardlinks_orphans_and_readme_env() {
             assert!(ext
                 .rows
                 .iter()
-                .any(|i| i.extension == "" && i.size == "64" && i.files == 4));
+                .any(|i| i.extension.is_empty() && i.size == 64 && i.files == 4));
             assert!(ext
                 .rows
                 .iter()
-                .any(|i| i.extension == ".env" && i.size == "19"));
+                .any(|i| i.extension == ".env" && i.size == 19));
         }
     }
 }
@@ -168,11 +160,11 @@ fn empty_comparison_still_returns_all_eight_zero_categories() {
     let stats = file_categories::get_file_categories(&c).unwrap();
     assert_eq!(stats.items.len(), 8);
     assert_eq!(stats.before.files, 0);
-    assert_eq!(stats.after.size, "0");
+    assert_eq!(stats.after.size, 0);
     assert!(stats
         .items
         .iter()
-        .all(|i| i.before.size == "0" && i.after.allocated == "0"));
+        .all(|i| i.before.size == 0 && i.after.allocated == 0));
 }
 
 #[test]

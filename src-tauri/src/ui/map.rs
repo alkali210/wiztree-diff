@@ -72,8 +72,8 @@ impl Chart {
     }
     fn invalidate(&mut self, service: &AppState) {
         if let Some(view) = self.view.take() {
-            if self.pending.take().is_some() {
-                let _ = service.release_layout(&view.comparison, "");
+            if let Some(request) = self.pending.take() {
+                let _ = service.release_layout(&view.comparison, &request);
             }
         }
         if let Some(old) = self.next.take() {
@@ -199,13 +199,13 @@ impl Workspace {
         let palette = self.palette;
         let bounds = self.chart.bounds.clone();
         let weak = cx.weak_entity();
-        let selected = self.selected.as_ref().and_then(|id| {
+        let selected = self.selected.and_then(|id| {
             let d = &self.chart.visible()?.data;
             let (c, layout) = self.service.layout(&d.comparison_id, &d.layout_id).ok()?;
             layout.get_bounds(&c, id).ok().flatten()
         });
         let hover = self.chart.hover.as_ref().map(|(_, h)| h.rect.clone());
-        let empty = frame.data.weight_total == "0";
+        let empty = frame.data.weight_total == 0;
         let canvas = canvas(
             move |b, _, _| bounds.set(b),
             move |b, _, w, cx| {
@@ -268,13 +268,9 @@ impl Workspace {
                 p.y + px(14.)
             };
             let detail = if self.mode == ChartMode::Delta {
-                format!(
-                    "{}  ·  绝对变化 {}",
-                    signed(value(&hit.value)),
-                    amount(&hit.weight)
-                )
+                format!("{}  ·  绝对变化 {}", signed(hit.value), bytes(hit.weight))
             } else {
-                amount(&hit.value)
+                bytes(hit.value)
             };
             plot = plot.child(
                 col()
@@ -354,20 +350,18 @@ impl Workspace {
                 },
                 palette.muted,
             ))
-            .child(number(amount(&d.weight_total), palette.text))
+            .child(number(bytes(d.weight_total), palette.text))
             .when(delta, |r| {
-                r.child(label("净值", palette.muted)).child(number(
-                    signed(value(&d.net_delta)),
-                    palette.delta(value(&d.net_delta)),
-                ))
+                r.child(label("净值", palette.muted))
+                    .child(number(signed(d.net_delta), palette.delta(d.net_delta)))
             });
         let breakdown = row().gap_2().when(delta, |r| {
             r.child(number(
-                format!("+{}", amount(&d.positive_total)),
+                format!("+{}", bytes(d.positive_total)),
                 palette.gain,
             ))
             .child(number(
-                format!("−{}", amount(&d.negative_total)),
+                format!("−{}", bytes(d.negative_total)),
                 palette.loss,
             ))
         });
@@ -452,7 +446,7 @@ fn paint_label(
         palette.text,
         &mut style,
     );
-    let value = shape(amount(&item.weight), palette.sub, &mut style);
+    let value = shape(bytes(item.weight), palette.sub, &mut style);
     let x = rect.origin.x + px(6.);
     let y = rect.origin.y
         + if directory {

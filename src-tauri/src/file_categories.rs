@@ -59,22 +59,14 @@ pub(crate) fn category_index_for_ext(extension: &str) -> usize {
     }
 }
 
-fn value(v: [u64; 3]) -> TypeValue {
-    TypeValue {
-        size: v[0].to_string(),
-        allocated: v[1].to_string(),
-        files: v[2],
-    }
-}
-
 pub fn get_file_categories(comparison: &Comparison) -> Result<FileCategoriesData> {
     let items = CATEGORIES
         .iter()
         .enumerate()
         .map(|(index, category)| FileCategoryItem {
             category: (*category).into(),
-            before: value(comparison.categories[0][index]),
-            after: value(comparison.categories[1][index]),
+            before: comparison.categories[0][index].into(),
+            after: comparison.categories[1][index].into(),
         })
         .collect();
     let mut totals = [[0u64; 3]; 2];
@@ -87,8 +79,8 @@ pub fn get_file_categories(comparison: &Comparison) -> Result<FileCategoriesData
     }
     Ok(FileCategoriesData {
         items,
-        before: value(totals[0]),
-        after: value(totals[1]),
+        before: totals[0].into(),
+        after: totals[1].into(),
         warnings: vec![
             "按实际文件路径汇总；不使用目录导出汇总，不按 MFT 去重；包含缺失父目录的文件".into(),
         ],

@@ -3,7 +3,7 @@ use tempfile::TempDir;
 use wiztree_diff_lib::{
     import::{self, JobControl},
     store::{self, Comparison},
-    types::{ChildSort, ChildSortBy, NodeKind, SortDirection},
+    types::{ChildSort, ChildSortBy, NodeId, NodeKind, RootCursor, SortDirection},
 };
 
 fn source(dir: &TempDir, name: &str, text: &str) -> std::path::PathBuf {
@@ -32,11 +32,8 @@ fn reordered_headers_bom_optional_trailing_columns_and_quoted_names() {
     let node = (1..=conn.nodes.len() as u32)
         .find(|&id| conn.entry(id, 0).unwrap().kind == NodeKind::File)
         .unwrap();
-    let entry = diff::get_details(&conn, &format!("n{node}"))
-        .unwrap()
-        .before
-        .unwrap();
-    assert_eq!(entry.allocated, "2150400");
+    let entry = diff::get_details(&conn, node).unwrap().before.unwrap();
+    assert_eq!(entry.allocated, 2150400);
     assert_eq!(entry.mft.as_deref(), Some("587612"));
     let (_, _, summary) = import_one("分配,大小,文件名称\n0,0,C:\\empty\\\n").unwrap();
     assert_eq!((summary.files, summary.folders), (0, 1));
@@ -181,14 +178,14 @@ fn out_of_order_actual_parents_preserve_all_paths_and_exact_children() {
         (1, 1)
     );
     assert_eq!(
-        (&*conn.summary.before.size, &*conn.summary.after.allocated),
-        ("4101", "8202")
+        (conn.summary.before.size, conn.summary.after.allocated),
+        (4101, 8202)
     );
     let root = id(&conn, "C:/Root/");
     let page =
-        diff::list_children(&conn, "test", Some(&root), false, ChildSort::default(), None).unwrap();
+        diff::list_children(&conn, "test", Some(root), false, ChildSort::default(), None).unwrap();
     assert_eq!(page.total_children, 4101);
-    let file = diff::get_details(&conn, &id(&conn, "C:/Root/Dir4100/File.TxT")).unwrap();
+    let file = diff::get_details(&conn, id(&conn, "C:/Root/Dir4100/File.TxT")).unwrap();
     assert_eq!(file.parent_id, Some(id(&conn, "C:/Root/Dir4100/")));
 }
 
@@ -212,7 +209,7 @@ fn prefix_views_preserve_roots_unc_and_mixed_separators_without_inventing_nodes(
     let (_dir, conn, _) = import_one(&text).unwrap();
     assert_eq!(conn.nodes.len(), originals.len());
     for original in originals {
-        let node = id(&conn, original)[1..].parse::<u32>().unwrap();
+        let node = id(&conn, original);
         assert_eq!(conn.canonical_path(node), import::normalize(original).0);
         assert_eq!(conn.path(node, 0), original);
     }
@@ -235,13 +232,13 @@ fn identical_snapshots_preserve_large_import_path_totals_and_hardlinks() {
     let totals = wiztree_diff_lib::file_categories::get_file_categories(&conn).unwrap();
     assert_eq!(
         (
-            &*totals.before.size,
-            &*totals.after.allocated,
+            totals.before.size,
+            totals.after.allocated,
             totals.after.files
         ),
-        ("10005", "20010", 10_005)
+        (10005, 20010, 10_005)
     );
-    let details = diff::get_details(&conn, &id(&conn, "C:\\Root\\a10004.TXT")).unwrap();
+    let details = diff::get_details(&conn, id(&conn, "C:\\Root\\a10004.TXT")).unwrap();
     assert_eq!(details.before.as_ref().unwrap().hardlink_count, 10_005);
     assert_eq!(details.after.as_ref().unwrap().hardlink_count, 10_005);
     assert_eq!(
@@ -312,17 +309,17 @@ fn details_preserve_every_field_original_path_spelling_and_kind() {
             store::build_comparison(&before, &after, "test", &JobControl::default(), &mut |_| {})
                 .unwrap();
         assert_eq!(conn.nodes.len(), 1);
-        let details = diff::get_details(&conn, "n1").unwrap();
+        let details = diff::get_details(&conn, 1).unwrap();
         let actual = details.after.unwrap();
-        assert_eq!(actual.size, changed[1]);
-        assert_eq!(actual.allocated, changed[2]);
+        assert_eq!(actual.size, changed[1].parse::<u64>().unwrap());
+        assert_eq!(actual.allocated, changed[2].parse::<u64>().unwrap());
         assert_eq!(actual.path, changed[0]);
         assert_eq!(
             actual.kind,
             if changed[0].ends_with('/') {
-                "directory"
+                NodeKind::Directory
             } else {
-                "file"
+                NodeKind::File
             }
         );
         for side in 0..2 {
@@ -358,7 +355,7 @@ fn details_keep_side_specific_hardlinks_and_canonical_numeric_fields() {
         "文件名称,大小,分配,文件,MFTRECNO\nC:\\r\\,1,2,1,1\nC:\\r\\one.txt,0001,0002,0,184467440737095516160\n",
     );
 
-    let one = diff::get_details(&conn, &id(&conn, "C:\\r\\one.txt")).unwrap();
+    let one = diff::get_details(&conn, id(&conn, "C:\\r\\one.txt")).unwrap();
     assert_eq!(one.before.as_ref().unwrap().hardlink_count, 2);
     assert_eq!(one.after.as_ref().unwrap().hardlink_count, 1);
     assert_eq!(
@@ -366,10 +363,7 @@ fn details_keep_side_specific_hardlinks_and_canonical_numeric_fields() {
         Some("184467440737095516160")
     );
     let summaries = &conn.summary;
-    assert_eq!(
-        (&*summaries.before.size, &*summaries.after.size),
-        ("2", "1")
-    );
+    assert_eq!((summaries.before.size, summaries.after.size), (2, 1));
 }
 
 #[test]
@@ -384,13 +378,13 @@ fn large_imports_match_normalized_ids_and_reject_late_conflicts() {
     let totals = wiztree_diff_lib::file_categories::get_file_categories(&conn).unwrap();
     assert_eq!(
         (
-            &*totals.before.size,
-            &*totals.after.allocated,
+            totals.before.size,
+            totals.after.allocated,
             totals.after.files
         ),
-        ("10005", "20010", 10_005)
+        (10005, 20010, 10_005)
     );
-    let details = diff::get_details(&conn, &id(&conn, "C:\\Root\\a10004.TXT")).unwrap();
+    let details = diff::get_details(&conn, id(&conn, "C:\\Root\\a10004.TXT")).unwrap();
     assert_eq!(details.before.unwrap().path, "C:\\Root\\a10004.TXT");
     assert_eq!(details.after.unwrap().path, "c:/root/a10004.TXT");
     text.push_str("c:/ROOT/A0.txt,1,2\n");
@@ -423,9 +417,9 @@ fn roots_are_windows_unc_and_nonnested_with_count_warnings() {
     );
     let before = &conn.summary.before;
     let warnings = &conn.summary.warnings;
-    assert_eq!(before.size, "15");
-    assert_eq!(before.allocated, "26");
-    assert_eq!(before.roots.len(), 2);
+    assert_eq!(before.size, 15);
+    assert_eq!(before.allocated, 26);
+    assert_eq!(before.root_count, 2);
     assert!(warnings.iter().any(|s| s.contains("1 个文件")));
     assert!(warnings.iter().any(|s| s.contains("计数")));
     assert!(!warnings.iter().any(|s| s.contains("根范围不同")));
@@ -513,14 +507,12 @@ fn root_pages_cover_file_only_snapshots_and_preserve_each_side_spelling() {
             &summary.after
         };
         assert_eq!(source.root_count, 450);
-        assert_eq!(source.roots.len(), 200);
-        assert!(source.roots_truncated);
         let mut cursor = None;
         let mut seen = std::collections::BTreeSet::new();
         let mut previous = None;
         let mut pages = Vec::new();
         loop {
-            let page = diff::list_roots(&conn, "test", side, cursor.as_deref()).unwrap();
+            let page = diff::list_roots(&conn, "test", side, cursor.as_ref()).unwrap();
             assert_eq!(page.total_roots, 450);
             pages.push(page.rows.len());
             for row in page.rows {
@@ -530,19 +522,13 @@ fn root_pages_cover_file_only_snapshots_and_preserve_each_side_spelling() {
                     assert!(last < key);
                 }
                 previous = Some(key);
-                assert_eq!(row.kind, "file");
+                assert_eq!(row.kind, NodeKind::File);
                 if side == SnapshotSide::Before {
                     assert!(row.path.starts_with("C:\\Orphans\\Ä"));
-                    assert_eq!(
-                        (row.size.as_str(), row.allocated.as_str()),
-                        ("9007199254740993", "2")
-                    );
+                    assert_eq!((row.size, row.allocated), (9007199254740993, 2));
                 } else {
                     assert!(row.path.starts_with("c:/orphans/ä"));
-                    assert_eq!(
-                        (row.size.as_str(), row.allocated.as_str()),
-                        ("9007199254740994", "3")
-                    );
+                    assert_eq!((row.size, row.allocated), (9007199254740994, 3));
                 }
             }
             cursor = page.next_cursor;
@@ -567,30 +553,30 @@ fn root_pages_cover_file_only_snapshots_and_preserve_each_side_spelling() {
             .code,
         "INVALID_CURSOR"
     );
-    for (field, value) in [
-        ("comparison", serde_json::json!("different")),
-        ("path", serde_json::json!("nonexistent")),
-        ("node", serde_json::json!(0)),
-        ("node", serde_json::json!(999999)),
-        ("extra", serde_json::json!(true)),
+    for invalid in [
+        RootCursor {
+            comparison: "different".into(),
+            ..cursor.clone()
+        },
+        RootCursor {
+            node: 0,
+            ..cursor.clone()
+        },
+        RootCursor {
+            node: u32::MAX,
+            ..cursor.clone()
+        },
+        RootCursor {
+            rank: 400,
+            ..cursor.clone()
+        },
+        RootCursor {
+            rank: usize::MAX,
+            ..cursor.clone()
+        },
     ] {
-        let mut invalid: serde_json::Value = serde_json::from_str(&cursor).unwrap();
-        invalid[field] = value;
         assert_eq!(
-            diff::list_roots(
-                &conn,
-                "test",
-                SnapshotSide::Before,
-                Some(&invalid.to_string())
-            )
-            .unwrap_err()
-            .code,
-            "INVALID_CURSOR"
-        );
-    }
-    for malformed in ["garbage", "{}", "[]", "null"] {
-        assert_eq!(
-            diff::list_roots(&conn, "test", SnapshotSide::Before, Some(malformed))
+            diff::list_roots(&conn, "test", SnapshotSide::Before, Some(&invalid))
                 .unwrap_err()
                 .code,
             "INVALID_CURSOR"
@@ -607,7 +593,6 @@ fn root_set_difference_after_preview_and_exact_page_boundary_are_not_hidden() {
     let (_dir, conn) = comparison(&before, &before);
     let summary = &conn.summary;
     assert_eq!(summary.before.root_count, 200);
-    assert!(!summary.before.roots_truncated);
     let page = diff::list_roots(&conn, "test", SnapshotSide::Before, None).unwrap();
     assert_eq!(page.rows.len(), 200);
     assert!(page.next_cursor.is_none());
@@ -617,20 +602,17 @@ fn root_set_difference_after_preview_and_exact_page_boundary_are_not_hidden() {
     let summary = &conn.summary;
     assert_eq!(summary.before.root_count, 201);
     assert_eq!(summary.after.root_count, 201);
-    assert!(summary.before.roots_truncated && summary.after.roots_truncated);
-    assert_eq!(
-        summary
-            .before
-            .roots
-            .iter()
-            .map(|r| &r.path)
-            .collect::<Vec<_>>(),
-        summary
-            .after
-            .roots
-            .iter()
-            .map(|r| &r.path)
+    let first_paths = |side| {
+        let page = diff::list_roots(&conn, "test", side, None).unwrap();
+        assert!(page.next_cursor.is_some());
+        page.rows
+            .into_iter()
+            .map(|row| row.path)
             .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        first_paths(SnapshotSide::Before),
+        first_paths(SnapshotSide::After)
     );
     assert!(summary.warnings.iter().any(|w| w.contains("根范围不同")));
     for (side, path) in [
@@ -638,7 +620,7 @@ fn root_set_difference_after_preview_and_exact_page_boundary_are_not_hidden() {
         (SnapshotSide::After, "D:\\tail-after\\"),
     ] {
         let first = diff::list_roots(&conn, "test", side, None).unwrap();
-        let tail = diff::list_roots(&conn, "test", side, first.next_cursor.as_deref()).unwrap();
+        let tail = diff::list_roots(&conn, "test", side, first.next_cursor.as_ref()).unwrap();
         assert_eq!(tail.total_roots, 201);
         assert_eq!(tail.rows.len(), 1);
         assert_eq!(tail.rows[0].path, path);
@@ -654,11 +636,7 @@ fn unc_nested_roots_are_listed_but_not_double_counted() {
     let summary = &conn.summary;
     for source in [&summary.before, &summary.after] {
         assert_eq!(source.root_count, 4);
-        assert!(!source.roots_truncated);
-        assert_eq!(
-            (source.size.as_str(), source.allocated.as_str()),
-            ("13", "24")
-        );
+        assert_eq!((source.size, source.allocated), (13, 24));
     }
     for side in [SnapshotSide::Before, SnapshotSide::After] {
         let roots = diff::list_roots(&conn, "test", side, None).unwrap();
@@ -669,8 +647,8 @@ fn unc_nested_roots_are_listed_but_not_double_counted() {
     assert!(!summary.warnings.iter().any(|w| w.contains("根范围不同")));
     assert!(summary.warnings.iter().any(|w| w.contains("2 个嵌套")));
     let chart = request_frame(&conn, Metric::Size, ChartMode::Before, 0).unwrap();
-    assert_eq!(chart.weight_total, "10");
-    assert_eq!(chart.exported_total, "13");
+    assert_eq!(chart.weight_total, 10);
+    assert_eq!(chart.exported_total, 13);
     assert_eq!(chart.file_count, 2);
 }
 
@@ -682,12 +660,11 @@ fn comparison(before: &str, after: &str) -> (TempDir, Comparison) {
         store::build_comparison(&b, &a, "test", &JobControl::default(), &mut |_| {}).unwrap();
     (dir, comparison)
 }
-fn id(comparison: &Comparison, path: &str) -> String {
+fn id(comparison: &Comparison, path: &str) -> NodeId {
     let key = import::normalize(path).0;
-    let node = (1..=comparison.nodes.len() as u32)
+    (1..=comparison.nodes.len() as u32)
         .find(|&id| comparison.canonical_path(id) == key)
-        .unwrap();
-    format!("n{node}")
+        .unwrap()
 }
 #[test]
 fn details_preserve_precise_side_bytes_and_metadata() {
@@ -696,19 +673,16 @@ fn details_preserve_precise_side_bytes_and_metadata() {
         "文件名称,大小,分配,MFTRECNO\nC:\\Big.TXT,9007199254740994,9223372036854775807,184467440737095516160\n",
     );
 
-    let details = diff::get_details(&conn, &id(&conn, "C:\\Big.TXT")).unwrap();
-    assert_eq!(
-        (&*details.size_delta, &*details.allocated_delta),
-        ("1", "1")
-    );
-    assert_eq!(details.before.as_ref().unwrap().size, "9007199254740993");
-    assert_eq!(details.after.as_ref().unwrap().size, "9007199254740994");
+    let details = diff::get_details(&conn, id(&conn, "C:\\Big.TXT")).unwrap();
+    assert_eq!((details.size_delta, details.allocated_delta), (1, 1));
+    assert_eq!(details.before.as_ref().unwrap().size, 9007199254740993);
+    assert_eq!(details.after.as_ref().unwrap().size, 9007199254740994);
     assert_eq!(
         details.after.as_ref().unwrap().allocated,
-        "9223372036854775807"
+        9223372036854775807
     );
     for entry in [details.before.unwrap(), details.after.unwrap()] {
-        assert_eq!(entry.kind, "file");
+        assert_eq!(entry.kind, NodeKind::File);
         assert_eq!(entry.path, "C:\\Big.TXT");
         assert_eq!(entry.mft.as_deref(), Some("184467440737095516160"));
         assert_eq!(entry.hardlink_count, 1);
@@ -753,24 +727,23 @@ fn ranked_tree_pages_preserve_binary_unicode_order_and_validate_ranked_cursors()
             let page = diff::list_children(
                 &conn,
                 "test",
-                Some(&left),
+                Some(left),
                 changes,
                 ChildSort::default(),
-                cursor.as_deref(),
+                cursor.as_ref(),
             )
             .unwrap();
             if cursor.is_none() {
-                let mut corrupt: serde_json::Value =
-                    serde_json::from_str(page.next_cursor.as_deref().unwrap()).unwrap();
-                corrupt["rank"] = 0.into();
+                let mut corrupt = page.next_cursor.clone().unwrap();
+                corrupt.rank = 0;
                 assert_eq!(
                     diff::list_children(
                         &conn,
                         "test",
-                        Some(&left),
+                        Some(left),
                         changes,
                         ChildSort::default(),
-                        Some(&corrupt.to_string())
+                        Some(&corrupt)
                     )
                     .unwrap_err()
                     .code,
@@ -794,16 +767,10 @@ fn exact_statuses_internal_changes_and_signed_charts() {
     let a=format!("{header}C:\\test\\cancel\\b,150,192\nC:\\test\\cancel\\a,150,192\nC:\\test\\,1275,1792,new,975\nC:\\test\\cancel\\,300,384,new,300\nC:\\test\\keep,100,128,new\nC:\\test\\grow,300,384\nC:\\test\\shrink,400,512\nC:\\test\\add,75,128\nC:\\test\\allocOnly,100,256\nC:\\test\\zero,0,0\n");
     let (_dir, conn) = comparison(&b, &a);
     let summary = &conn.summary;
+    assert_eq!((summary.before.size, summary.after.size), (1250, 1275));
     assert_eq!(
-        (summary.before.size.as_str(), summary.after.size.as_str()),
-        ("1250", "1275")
-    );
-    assert_eq!(
-        (
-            summary.before.allocated.as_str(),
-            summary.after.allocated.as_str()
-        ),
-        ("1472", "1792")
+        (summary.before.allocated, summary.after.allocated),
+        (1472, 1792)
     );
     assert_eq!(
         (
@@ -817,7 +784,7 @@ fn exact_statuses_internal_changes_and_signed_charts() {
     let root = id(&conn, "C:\\test\\");
     let cancel = id(&conn, "C:\\test\\cancel\\");
     let page =
-        diff::list_children(&conn, "test", Some(&root), false, ChildSort::default(), None).unwrap();
+        diff::list_children(&conn, "test", Some(root), false, ChildSort::default(), None).unwrap();
     assert_eq!(page.total_children, 8);
     for row in &page.rows {
         match row.name.as_str() {
@@ -833,7 +800,7 @@ fn exact_statuses_internal_changes_and_signed_charts() {
         }
     }
     let filtered =
-        diff::list_children(&conn, "test", Some(&root), true, ChildSort::default(), None).unwrap();
+        diff::list_children(&conn, "test", Some(root), true, ChildSort::default(), None).unwrap();
     assert_eq!(filtered.rows.len(), 6);
     assert!(filtered.rows.iter().any(|r| r.node_id == cancel));
     assert_eq!(
@@ -844,8 +811,8 @@ fn exact_statuses_internal_changes_and_signed_charts() {
         1
     );
     for (metric, positive, negative, net) in [
-        (Metric::Size, "225", "200", "25"),
-        (Metric::Allocated, "448", "128", "320"),
+        (Metric::Size, 225, 200, 25),
+        (Metric::Allocated, 448, 128, 320),
     ] {
         let chart = request_frame(&conn, metric, ChartMode::Delta, 0).unwrap();
         assert_eq!(chart.positive_total, positive);
@@ -855,30 +822,23 @@ fn exact_statuses_internal_changes_and_signed_charts() {
     let cancel_children = diff::list_children(
         &conn,
         "test",
-        Some(&cancel),
+        Some(cancel),
         true,
         ChildSort::default(),
         None,
     )
     .unwrap();
     assert_eq!(cancel_children.total_children, 2);
-    for field in [true, false] {
-        let sum: i64 = cancel_children
+    for metric in [Metric::Size, Metric::Allocated] {
+        let sum: i128 = cancel_children
             .rows
             .iter()
-            .map(|r| {
-                if field {
-                    &r.size_delta
-                } else {
-                    &r.allocated_delta
-                }
-            })
-            .map(|v| v.parse::<i64>().unwrap())
+            .map(|r| metric.select(r.size_delta, r.allocated_delta))
             .sum();
         assert_eq!(sum, 0);
     }
-    let keep = diff::get_details(&conn, &id(&conn, "C:\\test\\keep")).unwrap();
-    assert_eq!(keep.size_delta, "0");
+    let keep = diff::get_details(&conn, id(&conn, "C:\\test\\keep")).unwrap();
+    assert_eq!(keep.size_delta, 0);
     assert_eq!(keep.before.unwrap().modified.as_deref(), Some("old"));
 }
 #[test]
@@ -886,20 +846,20 @@ fn type_replacement_exact_large_integers_and_mft_are_path_based() {
     let (_dir,conn)=comparison("文件名称,大小,分配,MFTRECNO\nC:\\t\\,9007199254740993,0\nC:\\t\\swap,0,0\nC:\\t\\Ä,9007199254740993,0,018446744073709551615\nC:\\t\\link,0,0,18446744073709551615\nD:\\other,0,0,18446744073709551615\n", "文件名称,大小,分配,MFTRECNO\nC:\\t\\,9007199254740994,0\nC:\\t\\swap\\,0,0\nC:\\t\\ä,9007199254740994,0,2\nC:\\t\\link,0,0,3\nD:\\other,0,0,3\n");
     let root = id(&conn, "c:\\t\\");
     let page =
-        diff::list_children(&conn, "test", Some(&root), false, ChildSort::default(), None).unwrap();
+        diff::list_children(&conn, "test", Some(root), false, ChildSort::default(), None).unwrap();
     let swap = page.rows.iter().find(|r| r.name == "swap").unwrap();
     assert_eq!(swap.status, Status::TypeChanged);
     assert!(swap.expandable);
-    let details = diff::get_details(&conn, &id(&conn, "c:\\t\\ä")).unwrap();
-    assert_eq!(details.size_delta, "1");
-    assert_eq!(details.before.as_ref().unwrap().size, "9007199254740993");
+    let details = diff::get_details(&conn, id(&conn, "c:\\t\\ä")).unwrap();
+    assert_eq!(details.size_delta, 1);
+    assert_eq!(details.before.as_ref().unwrap().size, 9007199254740993);
     assert_eq!(
         details.before.as_ref().unwrap().mft.as_deref(),
         Some("18446744073709551615")
     );
     assert_eq!(details.before.unwrap().hardlink_count, 2);
     assert_eq!(
-        diff::get_details(&conn, &id(&conn, "D:\\other"))
+        diff::get_details(&conn, id(&conn, "D:\\other"))
             .unwrap()
             .before
             .unwrap()
@@ -910,15 +870,20 @@ fn type_replacement_exact_large_integers_and_mft_are_path_based() {
         page.rows.iter().find(|r| r.name == "link").unwrap().status,
         Status::Unchanged
     );
-    assert!(
-        diff::list_children(&conn, "stale", Some(&root), false, ChildSort::default(), None)
-            .is_err()
-    );
-    assert!(diff::get_details(&conn, "n999999").is_err());
+    assert!(diff::list_children(
+        &conn,
+        "stale",
+        Some(root),
+        false,
+        ChildSort::default(),
+        None
+    )
+    .is_err());
+    assert!(diff::get_details(&conn, 999999).is_err());
     assert!(diff::list_children(
         &conn,
         "test",
-        Some(&id(&conn, "c:\\t\\link")),
+        Some(id(&conn, "c:\\t\\link")),
         false,
         ChildSort::default(),
         None
@@ -945,10 +910,10 @@ fn tree_keyset_pagination_and_complete_signed_leaf_geometry_are_exact() {
         let page = diff::list_children(
             &conn,
             "test",
-            Some(&root),
+            Some(root),
             false,
             ChildSort::default(),
-            cursor.as_deref(),
+            cursor.as_ref(),
         )
         .unwrap();
         assert_eq!(page.total_children, 450);
@@ -971,27 +936,33 @@ fn tree_keyset_pagination_and_complete_signed_leaf_geometry_are_exact() {
         None,
         false,
         ChildSort::default(),
-        first_cursor.as_deref()
+        first_cursor.as_ref()
     )
     .is_err());
     assert!(diff::list_children(
         &conn,
         "test",
-        Some(&root),
+        Some(root),
         true,
         ChildSort::default(),
-        first_cursor.as_deref()
+        first_cursor.as_ref()
     )
     .is_err());
-    assert!(diff::list_children(
-        &conn,
-        "test",
-        Some(&root),
-        false,
-        ChildSort::default(),
-        Some("garbage")
-    )
-    .is_err());
+    let mut wrong_boundary = first_cursor.unwrap();
+    wrong_boundary.node = root;
+    assert_eq!(
+        diff::list_children(
+            &conn,
+            "test",
+            Some(root),
+            false,
+            ChildSort::default(),
+            Some(&wrong_boundary)
+        )
+        .unwrap_err()
+        .code,
+        "INVALID_CURSOR"
+    );
     for metric in [Metric::Size, Metric::Allocated] {
         for mode in [ChartMode::Before, ChartMode::After, ChartMode::Delta] {
             let layout = global_treemap::TreemapLayout::build(
@@ -1007,16 +978,16 @@ fn tree_keyset_pagination_and_complete_signed_leaf_geometry_are_exact() {
             assert_eq!(chart.visible_file_count, 450);
             for i in 0..450 {
                 assert!(layout
-                    .get_bounds(&conn, &id(&conn, &format!("C:\\wide\\f{i:04}")))
+                    .get_bounds(&conn, id(&conn, &format!("C:\\wide\\f{i:04}")))
                     .unwrap()
                     .is_some());
             }
             if matches!(mode, ChartMode::Delta) {
-                assert_eq!(chart.positive_total, "225");
-                assert_eq!(chart.negative_total, "225");
-                assert_eq!(chart.net_delta, "0");
+                assert_eq!(chart.positive_total, 225);
+                assert_eq!(chart.negative_total, 225);
+                assert_eq!(chart.net_delta, 0);
             } else {
-                assert_eq!(chart.weight_total, "4500");
+                assert_eq!(chart.weight_total, 4500);
             }
         }
     }
@@ -1067,14 +1038,15 @@ fn missing_intermediate_roots_remain_real_roots_without_fabricated_children() {
     let after = before.replace("child\\f,10,20", "child\\f,11,21");
     let (_dir, conn) = comparison(before, &after);
     let summary = &conn.summary;
-    assert_eq!(summary.before.roots.len(), 3);
-    assert_eq!(summary.before.size, "15");
-    assert_eq!(summary.before.allocated, "28");
+    assert_eq!(summary.before.root_count, 3);
+    assert_eq!(summary.before.size, 15);
+    assert_eq!(summary.before.allocated, 28);
     assert!(summary.warnings.iter().any(|s| s.contains("中间父目录")));
     assert!(summary.warnings.iter().any(|s| s.contains("计数")));
     let root = id(&conn, "C:\\r\\");
     let child = id(&conn, "C:\\r\\gap\\child\\");
-    let roots = diff::list_children(&conn, "test", None, false, ChildSort::default(), None).unwrap();
+    let roots =
+        diff::list_children(&conn, "test", None, false, ChildSort::default(), None).unwrap();
     assert_eq!(roots.total_children, 3);
     assert!(
         !roots
@@ -1093,15 +1065,22 @@ fn missing_intermediate_roots_remain_real_roots_without_fabricated_children() {
             .has_changes
     );
     assert_eq!(
-        diff::list_children(&conn, "test", Some(&root), false, ChildSort::default(), None)
+        diff::list_children(&conn, "test", Some(root), false, ChildSort::default(), None)
             .unwrap()
             .total_children,
         0
     );
     assert_eq!(
-        diff::list_children(&conn, "test", Some(&child), false, ChildSort::default(), None)
-            .unwrap()
-            .total_children,
+        diff::list_children(
+            &conn,
+            "test",
+            Some(child),
+            false,
+            ChildSort::default(),
+            None
+        )
+        .unwrap()
+        .total_children,
         1
     );
     for metric in [Metric::Size, Metric::Allocated] {
@@ -1116,13 +1095,13 @@ fn missing_intermediate_roots_remain_real_roots_without_fabricated_children() {
             .unwrap();
             let chart = layout.frame(&conn, "snapshot-layout").unwrap();
             assert_eq!(chart.file_count, 1);
-            assert_ne!(chart.exported_total, chart.weight_total);
-            assert!(layout.get_bounds(&conn, &child).unwrap().is_some());
-            assert!(layout.get_bounds(&conn, &root).unwrap().is_none());
+            assert_ne!(chart.exported_total, i128::from(chart.weight_total));
+            assert!(layout.get_bounds(&conn, child).unwrap().is_some());
+            assert!(layout.get_bounds(&conn, root).unwrap().is_none());
         }
         let delta = request_frame(&conn, metric, ChartMode::Delta, 0).unwrap();
-        assert_eq!(delta.weight_total, "1");
-        assert_eq!(delta.net_delta, "1");
+        assert_eq!(delta.weight_total, 1);
+        assert_eq!(delta.net_delta, 1);
     }
 }
 #[test]
@@ -1131,15 +1110,15 @@ fn workspace_scope_eligibility_never_changes_raw_node_deltas() {
     let after = "文件名称,大小,分配\nC:\\r\\,100,200\nC:\\r\\child\\,10,20\nD:\\other\\,7,11\n";
     let (_dir, conn) = comparison(before, after);
     let summary = &conn.summary;
-    assert_eq!(summary.before.roots.len(), 2);
-    assert_eq!(summary.after.roots.len(), 2);
+    assert_eq!(summary.before.root_count, 2);
+    assert_eq!(summary.after.root_count, 2);
     let child = id(&conn, "C:\\r\\child\\");
-    let details = diff::get_details(&conn, &child).unwrap();
-    assert_eq!(details.size_delta, "0");
-    assert_eq!(details.allocated_delta, "0");
+    let details = diff::get_details(&conn, child).unwrap();
+    assert_eq!(details.size_delta, 0);
+    assert_eq!(details.allocated_delta, 0);
     for (metric, b, a, net) in [
-        (Metric::Size, "15", "107", "92"),
-        (Metric::Allocated, "28", "211", "183"),
+        (Metric::Size, 15, 107, 92),
+        (Metric::Allocated, 28, 211, 183),
     ] {
         let before_frame = request_frame(&conn, metric, ChartMode::Before, 0).unwrap();
         let after_frame = request_frame(&conn, metric, ChartMode::After, 0).unwrap();
@@ -1147,7 +1126,7 @@ fn workspace_scope_eligibility_never_changes_raw_node_deltas() {
         assert_eq!(after_frame.exported_total, a);
         for mode in [ChartMode::Before, ChartMode::After, ChartMode::Delta] {
             let frame = request_frame(&conn, metric, mode, 0).unwrap();
-            assert_eq!(frame.weight_total, "0");
+            assert_eq!(frame.weight_total, 0);
             assert_eq!(frame.file_count, 0);
         }
         assert_eq!(
@@ -1159,14 +1138,14 @@ fn workspace_scope_eligibility_never_changes_raw_node_deltas() {
     }
     let (_dir, conn) = comparison(after, before);
     assert_eq!(
-        diff::get_details(&conn, &id(&conn, "C:\\r\\child\\"))
+        diff::get_details(&conn, id(&conn, "C:\\r\\child\\"))
             .unwrap()
             .size_delta,
-        "0"
+        0
     );
     let frame = request_frame(&conn, Metric::Size, ChartMode::Delta, 0).unwrap();
-    assert_eq!(frame.net_delta, "0");
-    assert_eq!(frame.exported_total, "-92");
+    assert_eq!(frame.net_delta, 0);
+    assert_eq!(frame.exported_total, -92);
 }
 #[test]
 fn paged_direct_children_and_complete_global_leaves_respect_exact_edges() {
@@ -1192,10 +1171,10 @@ fn paged_direct_children_and_complete_global_leaves_respect_exact_edges() {
         let page = diff::list_children(
             &conn,
             "test",
-            Some(&root),
+            Some(root),
             false,
             ChildSort::default(),
-            cursor.as_deref(),
+            cursor.as_ref(),
         )
         .unwrap();
         assert_eq!(page.total_children, 450);
@@ -1211,13 +1190,10 @@ fn paged_direct_children_and_complete_global_leaves_respect_exact_edges() {
     assert_eq!(seen.len(), 450);
     let summary = &conn.summary;
     assert_eq!(summary.before.root_count, 901);
-    assert_eq!(summary.before.roots.len(), 200);
-    assert!(summary.before.roots_truncated);
     let mut cursor = None;
     let mut all_roots = std::collections::BTreeSet::new();
     loop {
-        let page =
-            diff::list_roots(&conn, "test", SnapshotSide::Before, cursor.as_deref()).unwrap();
+        let page = diff::list_roots(&conn, "test", SnapshotSide::Before, cursor.as_ref()).unwrap();
         assert_eq!(page.total_roots, 901);
         assert!(page.rows.len() <= 200);
         for row in page.rows {
@@ -1234,10 +1210,10 @@ fn paged_direct_children_and_complete_global_leaves_respect_exact_edges() {
             let chart = request_frame(&conn, metric, mode, 0).unwrap();
             assert_eq!(chart.file_count, 450);
             if matches!(mode, ChartMode::Delta) {
-                assert_eq!(chart.net_delta, "0");
+                assert_eq!(chart.net_delta, 0);
                 assert_eq!(chart.visible_file_count, 450);
             } else {
-                assert_ne!(chart.exported_total, chart.weight_total);
+                assert_ne!(chart.exported_total, i128::from(chart.weight_total));
             }
         }
     }
@@ -1252,10 +1228,10 @@ fn absolute_delta_total_preserves_values_beyond_signed_integer() {
     // Each signed side fits i64; their gross change is exactly twice i64::MAX.
     for depth in [1, 3, 0] {
         let frame = request_frame(&conn, Metric::Size, ChartMode::Delta, depth).unwrap();
-        assert_eq!(frame.weight_total, (2u64 * i64::MAX as u64).to_string());
-        assert_eq!(frame.positive_total, i64::MAX.to_string());
-        assert_eq!(frame.negative_total, i64::MAX.to_string());
-        assert_eq!(frame.net_delta, "0");
+        assert_eq!(frame.weight_total, 2u64 * i64::MAX as u64);
+        assert_eq!(frame.positive_total, i64::MAX as u64);
+        assert_eq!(frame.negative_total, i64::MAX as u64);
+        assert_eq!(frame.net_delta, 0);
         assert_eq!(frame.visible_file_count, 2);
         assert_eq!(frame.rendered_block_count, if depth == 1 { 1 } else { 2 });
     }
@@ -1277,10 +1253,10 @@ fn directory_first_cursor_crosses_the_file_boundary_without_repeats() {
         let page = diff::list_children(
             &conn,
             "test",
-            Some(&root),
+            Some(root),
             false,
             ChildSort::default(),
-            cursor.as_deref(),
+            cursor.as_ref(),
         )
         .unwrap();
         all.extend(page.rows);
@@ -1306,10 +1282,10 @@ fn leaf_details_preserve_displayed_side_spelling() {
         "文件名称,大小,分配\nC:\\Mixed.PY,10,20\n",
         "文件名称,大小,分配\nc:/MIXED.py,11,21\n",
     );
-    let details = diff::get_details(&conn, &id(&conn, "C:\\Mixed.PY")).unwrap();
+    let details = diff::get_details(&conn, id(&conn, "C:\\Mixed.PY")).unwrap();
     assert_eq!(details.before.as_ref().unwrap().path, "C:\\Mixed.PY");
     assert_eq!(details.after.as_ref().unwrap().path, "c:/MIXED.py");
-    assert_eq!(details.size_delta, "1");
+    assert_eq!(details.size_delta, 1);
 }
 
 fn chronology_csv(description: Option<&str>, size: u64) -> String {
@@ -1333,10 +1309,10 @@ fn reversed_export_times_warn_without_reordering_or_scope_confirmation() {
     assert_eq!(warning.before_time, "2026-10-07 12:30:40");
     assert_eq!(warning.after_time, "2026-10-06 23:59:59");
     assert!(c.summary.warnings.is_empty());
-    let details = diff::get_details(&c, &id(&c, "C:\\r\\a.txt")).unwrap();
-    assert_eq!(details.before.as_ref().unwrap().size, "10");
-    assert_eq!(details.after.as_ref().unwrap().size, "20");
-    assert_eq!(details.size_delta, "10");
+    let details = diff::get_details(&c, id(&c, "C:\\r\\a.txt")).unwrap();
+    assert_eq!(details.before.as_ref().unwrap().size, 10);
+    assert_eq!(details.after.as_ref().unwrap().size, 20);
+    assert_eq!(details.size_delta, 10);
 }
 #[test]
 fn export_order_uses_calendar_values_and_strictly_newer_times() {
@@ -1450,7 +1426,7 @@ C:\\s\\plain,100,200,,\n"
         diff::list_children(
             &conn,
             "test",
-            Some(&root),
+            Some(root),
             false,
             ChildSort {
                 by,
@@ -1469,63 +1445,163 @@ C:\\s\\plain,100,200,,\n"
     // Name keeps directories first in both directions.
     assert_eq!(
         names(ChildSortBy::Name, SortDirection::Asc, Metric::Size),
-        vec!["dir_a", "dir_b", "swap", "added.dll", "big.bin", "plain", "removed.txt"]
+        vec![
+            "dir_a",
+            "dir_b",
+            "swap",
+            "added.dll",
+            "big.bin",
+            "plain",
+            "removed.txt"
+        ]
     );
     assert_eq!(
         names(ChildSortBy::Name, SortDirection::Desc, Metric::Size),
-        vec!["swap", "dir_b", "dir_a", "removed.txt", "plain", "big.bin", "added.dll"]
+        vec![
+            "swap",
+            "dir_b",
+            "dir_a",
+            "removed.txt",
+            "plain",
+            "big.bin",
+            "added.dll"
+        ]
     );
 
     // Before/After size & allocated: missing side sorts last in both directions.
     assert_eq!(
         names(ChildSortBy::Before, SortDirection::Desc, Metric::Size),
-        vec!["big.bin", "dir_a", "plain", "dir_b", "removed.txt", "swap", "added.dll"]
+        vec![
+            "big.bin",
+            "dir_a",
+            "plain",
+            "dir_b",
+            "removed.txt",
+            "swap",
+            "added.dll"
+        ]
     );
     assert_eq!(
         names(ChildSortBy::Before, SortDirection::Asc, Metric::Size),
-        vec!["swap", "removed.txt", "dir_b", "plain", "dir_a", "big.bin", "added.dll"]
+        vec![
+            "swap",
+            "removed.txt",
+            "dir_b",
+            "plain",
+            "dir_a",
+            "big.bin",
+            "added.dll"
+        ]
     );
     assert_eq!(
         names(ChildSortBy::After, SortDirection::Desc, Metric::Allocated),
-        vec!["added.dll", "plain", "dir_b", "dir_a", "big.bin", "swap", "removed.txt"]
+        vec![
+            "added.dll",
+            "plain",
+            "dir_b",
+            "dir_a",
+            "big.bin",
+            "swap",
+            "removed.txt"
+        ]
     );
 
     // Delta respects signed i128 precision and metric switch (size vs allocated).
     // Size deltas: added.dll(+500), swap(+10), big.bin(+2), dir_a/dir_b/plain(0), removed.txt(-30).
     assert_eq!(
         names(ChildSortBy::Delta, SortDirection::Desc, Metric::Size),
-        vec!["added.dll", "swap", "big.bin", "dir_a", "dir_b", "plain", "removed.txt"]
+        vec![
+            "added.dll",
+            "swap",
+            "big.bin",
+            "dir_a",
+            "dir_b",
+            "plain",
+            "removed.txt"
+        ]
     );
     assert_eq!(
         names(ChildSortBy::Delta, SortDirection::Asc, Metric::Size),
-        vec!["removed.txt", "dir_a", "dir_b", "plain", "big.bin", "swap", "added.dll"]
+        vec![
+            "removed.txt",
+            "dir_a",
+            "dir_b",
+            "plain",
+            "big.bin",
+            "swap",
+            "added.dll"
+        ]
     );
     // Allocated deltas: added.dll(+900), swap(+10), dir_a/dir_b/plain(0), big.bin(-50), removed.txt(-400).
     assert_eq!(
         names(ChildSortBy::Delta, SortDirection::Asc, Metric::Allocated),
-        vec!["removed.txt", "big.bin", "dir_a", "dir_b", "plain", "swap", "added.dll"]
+        vec![
+            "removed.txt",
+            "big.bin",
+            "dir_a",
+            "dir_b",
+            "plain",
+            "swap",
+            "added.dll"
+        ]
     );
 
     // Kind groups typeChanged, folders, plain files, then file extensions.
     assert_eq!(
         names(ChildSortBy::Kind, SortDirection::Asc, Metric::Size),
-        vec!["swap", "dir_a", "dir_b", "plain", "big.bin", "added.dll", "removed.txt"]
+        vec![
+            "swap",
+            "dir_a",
+            "dir_b",
+            "plain",
+            "big.bin",
+            "added.dll",
+            "removed.txt"
+        ]
     );
 
     // Modified compares dates chronologically (2026/9/30 < 2026/10/1) with missing last.
     assert_eq!(
-        names(ChildSortBy::BeforeModified, SortDirection::Desc, Metric::Size),
-        vec!["big.bin", "dir_a", "dir_b", "removed.txt", "swap", "added.dll", "plain"]
+        names(
+            ChildSortBy::BeforeModified,
+            SortDirection::Desc,
+            Metric::Size
+        ),
+        vec![
+            "big.bin",
+            "dir_a",
+            "dir_b",
+            "removed.txt",
+            "swap",
+            "added.dll",
+            "plain"
+        ]
     );
     assert_eq!(
         names(ChildSortBy::AfterModified, SortDirection::Asc, Metric::Size),
-        vec!["swap", "dir_b", "dir_a", "big.bin", "added.dll", "plain", "removed.txt"]
+        vec![
+            "swap",
+            "dir_b",
+            "dir_a",
+            "big.bin",
+            "added.dll",
+            "plain",
+            "removed.txt"
+        ]
     );
 
     // Attributes use after ?? before with missing last.
     assert_eq!(
         names(ChildSortBy::Attributes, SortDirection::Asc, Metric::Size),
-        vec!["swap", "big.bin", "dir_b", "dir_a", "removed.txt", "added.dll", "plain"]
+        vec![
+            "swap",
+            "big.bin",
+            "dir_b",
+            "dir_a",
+            "removed.txt",
+            "added.dll",
+            "plain"
+        ]
     );
 
     // Pagination under non-default sort spans pages without gaps/duplicates and rejects mismatched sort cursors.
@@ -1542,23 +1618,33 @@ C:\\s\\plain,100,200,,\n"
         direction: SortDirection::Desc,
         metric: Metric::Size,
     };
-    let page1 = diff::list_children(&wide, "test", Some(&wroot), false, sort, None).unwrap();
+    let page1 = diff::list_children(&wide, "test", Some(wroot), false, sort, None).unwrap();
     assert_eq!(page1.rows.len(), 200);
     assert_eq!(page1.rows[0].name, "f000");
-    let cursor1 = page1.next_cursor.as_deref().unwrap();
-    let page2 = diff::list_children(&wide, "test", Some(&wroot), false, sort, Some(cursor1)).unwrap();
+    let cursor1 = page1.next_cursor.as_ref().unwrap();
+    let page2 =
+        diff::list_children(&wide, "test", Some(wroot), false, sort, Some(cursor1)).unwrap();
     assert_eq!(page2.rows.len(), 50);
     assert_eq!(page2.rows[49].name, "f249");
     assert!(page2.next_cursor.is_none());
 
     // Changing direction, column, or metric invalidates the cursor.
     for other in [
-        ChildSort { direction: SortDirection::Asc, ..sort },
-        ChildSort { by: ChildSortBy::After, ..sort },
-        ChildSort { metric: Metric::Allocated, ..sort },
+        ChildSort {
+            direction: SortDirection::Asc,
+            ..sort
+        },
+        ChildSort {
+            by: ChildSortBy::After,
+            ..sort
+        },
+        ChildSort {
+            metric: Metric::Allocated,
+            ..sort
+        },
     ] {
         assert_eq!(
-            diff::list_children(&wide, "test", Some(&wroot), false, other, Some(cursor1))
+            diff::list_children(&wide, "test", Some(wroot), false, other, Some(cursor1))
                 .unwrap_err()
                 .code,
             "INVALID_CURSOR"
@@ -1586,7 +1672,7 @@ D:\\中文目录\\other.txt,10,16,,,42\n\
     let (_dir, conn) = comparison(&csv, &csv);
 
     // Multi-byte varint cold detail fields round-trip identically.
-    let ä = diff::get_details(&conn, &id(&conn, "C:\\中文目录\\子目录\\Ä文件.TXT")).unwrap();
+    let ä = diff::get_details(&conn, id(&conn, "C:\\中文目录\\子目录\\Ä文件.TXT")).unwrap();
     let before_ä = ä.before.as_ref().unwrap();
     assert_eq!(before_ä.modified.as_deref(), Some(long_modified.as_str()));
     assert_eq!(before_ä.attributes.as_deref(), Some(long_attr.as_str()));
@@ -1595,7 +1681,7 @@ D:\\中文目录\\other.txt,10,16,,,42\n\
 
     // u64::MAX and u64::MAX + 1 hardlink groups stay separate and volume-scoped.
     assert_eq!(
-        diff::get_details(&conn, &id(&conn, "C:\\中文目录\\子目录\\max64a.bin"))
+        diff::get_details(&conn, id(&conn, "C:\\中文目录\\子目录\\max64a.bin"))
             .unwrap()
             .before
             .unwrap()
@@ -1603,7 +1689,7 @@ D:\\中文目录\\other.txt,10,16,,,42\n\
         2
     );
     assert_eq!(
-        diff::get_details(&conn, &id(&conn, "C:\\中文目录\\子目录\\big1.bin"))
+        diff::get_details(&conn, id(&conn, "C:\\中文目录\\子目录\\big1.bin"))
             .unwrap()
             .before
             .unwrap()
@@ -1611,14 +1697,14 @@ D:\\中文目录\\other.txt,10,16,,,42\n\
         2
     );
     assert_eq!(
-        diff::get_details(&conn, &id(&conn, "D:\\中文目录\\other.txt"))
+        diff::get_details(&conn, id(&conn, "D:\\中文目录\\other.txt"))
             .unwrap()
             .before
             .unwrap()
             .hardlink_count,
         1
     );
-    let unc = diff::get_details(&conn, &id(&conn, "\\\\Server\\Share\\ΟΣ")).unwrap();
+    let unc = diff::get_details(&conn, id(&conn, "\\\\Server\\Share\\ΟΣ")).unwrap();
     assert_eq!(unc.before.unwrap().hardlink_count, 1);
     assert_eq!(
         import::normalize("\\\\Server\\Share\\ΟΣ").0,
@@ -1671,10 +1757,10 @@ fn parallel_chunked_import_preserves_multiline_quotes_error_precedence_and_cance
     assert_eq!(conn.summary.before.folders, 1);
     let quoted_details = diff::get_details(
         &conn,
-        &id(&conn, "C:\\中文根\\多行\r\n名称,\"引\"_00000.txt"),
+        id(&conn, "C:\\中文根\\多行\r\n名称,\"引\"_00000.txt"),
     )
     .unwrap();
-    assert_eq!(quoted_details.before.as_ref().unwrap().size, "1");
+    assert_eq!(quoted_details.before.as_ref().unwrap().size, 1);
     assert_eq!(quoted_details.before.as_ref().unwrap().hardlink_count, 4);
 
     // Deterministic error precedence: errors in both chunk 0 and chunk 2 must always report chunk 0's record.
@@ -1779,7 +1865,9 @@ fn parallel_chunked_import_preserves_multiline_quotes_error_precedence_and_cance
 
 #[test]
 fn locate_child_page_jumps_directly_to_target_page_and_preserves_cursor_continuity() {
-    let mut before = "文件名称,大小,分配\nC:\\wide\\,0,0\nC:\\other\\,0,0\nC:\\other\\alien.bin,10,10\n".to_owned();
+    let mut before =
+        "文件名称,大小,分配\nC:\\wide\\,0,0\nC:\\other\\,0,0\nC:\\other\\alien.bin,10,10\n"
+            .to_owned();
     let mut after = before.clone();
     for i in 0..450u64 {
         let size_b = i * 10;
@@ -1795,7 +1883,7 @@ fn locate_child_page_jumps_directly_to_target_page_and_preserves_cursor_continui
 
     // Default sort (Name Asc): item_420 is at index 420 -> page starting at 400.
     let default_sort = ChildSort::default();
-    let located = diff::locate_child_page(&conn, "test", Some(&wide), &target, false, default_sort)
+    let located = diff::locate_child_page(&conn, "test", Some(wide), target, false, default_sort)
         .unwrap()
         .unwrap();
     assert_eq!(located.start, 400);
@@ -1811,30 +1899,37 @@ fn locate_child_page_jumps_directly_to_target_page_and_preserves_cursor_continui
         direction: SortDirection::Desc,
         metric: Metric::Size,
     };
-    let page2 = diff::locate_child_page(&conn, "test", Some(&wide), &mid_target, false, desc_sort)
+    let page2 = diff::locate_child_page(&conn, "test", Some(wide), mid_target, false, desc_sort)
         .unwrap()
         .unwrap();
     assert_eq!(page2.start, 200);
     assert_eq!(page2.rows.len(), 200);
     assert!(page2.rows.iter().any(|r| r.node_id == mid_target));
-    let next_cursor = page2.next_cursor.as_deref().unwrap();
-    let page3 = diff::list_children(&conn, "test", Some(&wide), false, desc_sort, Some(next_cursor))
-        .unwrap();
+    let next_cursor = page2.next_cursor.as_ref().unwrap();
+    let page3 = diff::list_children(
+        &conn,
+        "test",
+        Some(wide),
+        false,
+        desc_sort,
+        Some(next_cursor),
+    )
+    .unwrap();
     assert_eq!(page3.rows.len(), 50);
     assert_eq!(page3.rows[0].name, "item_049");
 
     // Filtered out under changes_only, or belonging to a different parent, returns None.
     assert!(
-        diff::locate_child_page(&conn, "test", Some(&wide), &unchanged, true, default_sort)
+        diff::locate_child_page(&conn, "test", Some(wide), unchanged, true, default_sort)
             .unwrap()
             .is_none()
     );
     assert!(
-        diff::locate_child_page(&conn, "test", Some(&wide), &alien, false, default_sort)
+        diff::locate_child_page(&conn, "test", Some(wide), alien, false, default_sort)
             .unwrap()
             .is_none()
     );
-    let filtered = diff::locate_child_page(&conn, "test", Some(&wide), &target, true, default_sort)
+    let filtered = diff::locate_child_page(&conn, "test", Some(wide), target, true, default_sort)
         .unwrap()
         .unwrap();
     assert_eq!(filtered.start, 0);

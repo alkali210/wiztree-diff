@@ -2,7 +2,7 @@ use wiztree_diff_lib::{
     diff, file_extensions,
     import::{self, JobControl},
     store::{self, Comparison},
-    types::{ChildSort, Metric, SnapshotSide, Status},
+    types::{ChildSort, ExtensionCursor, Metric, NodeId, SnapshotSide, Status},
 };
 fn build(b: &str, a: &str) -> (tempfile::TempDir, Comparison) {
     let dir = tempfile::TempDir::new().unwrap();
@@ -15,16 +15,15 @@ fn build(b: &str, a: &str) -> (tempfile::TempDir, Comparison) {
             .unwrap();
     (dir, comparison)
 }
-fn id(c: &Comparison, p: &str) -> String {
+fn id(c: &Comparison, p: &str) -> NodeId {
     let key = import::normalize(p).0;
-    let node = (1..=c.nodes.len() as u32)
+    (1..=c.nodes.len() as u32)
         .find(|&id| c.canonical_path(id) == key)
-        .unwrap();
-    format!("n{node}")
+        .unwrap()
 }
 fn page(
     c: &Comparison,
-    parent: Option<&str>,
+    parent: Option<NodeId>,
     side: SnapshotSide,
 ) -> wiztree_diff_lib::types::ExtensionPage {
     file_extensions::list_extensions(c, "test", parent, side, Metric::Size, None).unwrap()
@@ -37,43 +36,34 @@ fn exact_leaf_scopes_hardlinks_zeros_orphans_type_changes_and_metadata() {
     let (_dir, c) = build(&b, &a);
     let all = page(&c, None, SnapshotSide::Before);
     assert_eq!(
-        (
-            all.total.size.as_str(),
-            all.total.allocated.as_str(),
-            all.total.files
-        ),
-        ("30", "44", 5)
+        (all.total.size, all.total.allocated, all.total.files),
+        (30, 44, 5)
     );
     let all_after = page(&c, None, SnapshotSide::After);
-    assert_eq!(
-        (all_after.total.size.as_str(), all_after.total.files),
-        ("32", 5)
-    );
+    assert_eq!((all_after.total.size, all_after.total.files), (32, 5));
     let root = id(&c, "C:\\root\\");
-    let scoped = page(&c, Some(&root), SnapshotSide::Before);
-    assert_eq!((scoped.total.size.as_str(), scoped.total.files), ("23", 4));
+    let scoped = page(&c, Some(root), SnapshotSide::Before);
+    assert_eq!((scoped.total.size, scoped.total.files), (23, 4));
     assert!(scoped
         .rows
         .iter()
-        .any(|i| i.extension == ".png" && i.files == 1 && i.size == "0"));
-    let scoped_after = page(&c, Some(&root), SnapshotSide::After);
-    assert_eq!(
-        (scoped_after.total.size.as_str(), scoped_after.total.files),
-        ("25", 4)
-    );
+        .any(|i| i.extension == ".png" && i.files == 1 && i.size == 0));
+    let scoped_after = page(&c, Some(root), SnapshotSide::After);
+    assert_eq!((scoped_after.total.size, scoped_after.total.files), (25, 4));
     let leaf = id(&c, "C:\\root\\sub\\a.py");
-    let own = page(&c, Some(&leaf), SnapshotSide::Before);
+    let own = page(&c, Some(leaf), SnapshotSide::Before);
     assert_eq!(own.rows.len(), 1);
-    assert_eq!((own.total.size.as_str(), own.total.files), ("10", 1));
+    assert_eq!((own.total.size, own.total.files), (10, 1));
     let swap = id(&c, "C:\\root\\swap");
-    let swap_before = page(&c, Some(&swap), SnapshotSide::Before);
-    let swap_after = page(&c, Some(&swap), SnapshotSide::After);
-    assert_eq!(swap_before.total.size, "3");
+    let swap_before = page(&c, Some(swap), SnapshotSide::Before);
+    let swap_after = page(&c, Some(swap), SnapshotSide::After);
+    assert_eq!(swap_before.total.size, 3);
     assert_eq!(swap_before.rows[0].extension, "");
-    assert_eq!(swap_after.total.size, "5");
+    assert_eq!(swap_after.total.size, 5);
     assert_eq!(swap_after.rows[0].extension, ".mp3");
     let sub = id(&c, "C:\\root\\sub\\");
-    let children = diff::list_children(&c, "test", Some(&sub), false, ChildSort::default(), None).unwrap();
+    let children =
+        diff::list_children(&c, "test", Some(sub), false, ChildSort::default(), None).unwrap();
     let row = children.rows.iter().find(|r| r.node_id == leaf).unwrap();
     assert_eq!(row.status, Status::Unchanged);
     assert_eq!(
@@ -95,7 +85,7 @@ fn exact_leaf_scopes_hardlinks_zeros_orphans_type_changes_and_metadata() {
         .unwrap()
         .modified
         .is_none());
-    for node in ["n999999", "garbage"] {
+    for node in [999999, 0] {
         assert_eq!(
             file_extensions::list_extensions(
                 &c,
@@ -129,7 +119,7 @@ fn extension_rules_keep_actual_suffixes_separate() {
             .files,
         3
     );
-    assert_eq!(stats.total.size, "21");
+    assert_eq!(stats.total.size, 21);
 }
 #[test]
 fn all_extension_pages_are_exact_and_cursors_bind_every_scope() {
@@ -142,20 +132,14 @@ fn all_extension_pages_are_exact_and_cursors_bind_every_scope() {
     for side in [SnapshotSide::Before, SnapshotSide::After] {
         for metric in [Metric::Size, Metric::Allocated] {
             let first =
-                file_extensions::list_extensions(&c, "test", Some(&root), side, metric, None)
+                file_extensions::list_extensions(&c, "test", Some(root), side, metric, None)
                     .unwrap();
             assert_eq!(first.rows.len(), 200);
             assert_eq!(first.total_extensions, 451);
-            assert_eq!(
-                first.total.size,
-                (0..451).map(|i| i % 3).sum::<i64>().to_string()
-            );
-            assert_eq!(
-                first.total.allocated,
-                (0..451).map(|i| i % 5).sum::<i64>().to_string()
-            );
+            assert_eq!(first.total.size, (0..451).map(|i| i % 3).sum::<u64>());
+            assert_eq!(first.total.allocated, (0..451).map(|i| i % 5).sum::<u64>());
             assert_eq!(first.total.files, 451);
-            let cursor = first.next_cursor.as_deref().unwrap();
+            let cursor = first.next_cursor.as_ref().unwrap();
             let other_side = if side == SnapshotSide::Before {
                 SnapshotSide::After
             } else {
@@ -167,8 +151,8 @@ fn all_extension_pages_are_exact_and_cursors_bind_every_scope() {
             };
             for (parent, s, m) in [
                 (None, side, metric),
-                (Some(root.as_str()), other_side, metric),
-                (Some(root.as_str()), side, other_metric),
+                (Some(root), other_side, metric),
+                (Some(root), side, other_metric),
             ] {
                 assert_eq!(
                     file_extensions::list_extensions(&c, "test", parent, s, m, Some(cursor))
@@ -177,40 +161,47 @@ fn all_extension_pages_are_exact_and_cursors_bind_every_scope() {
                     "INVALID_CURSOR"
                 );
             }
-            let mut tampered: serde_json::Value = serde_json::from_str(cursor).unwrap();
-            tampered["weight"] = serde_json::json!(99);
-            assert_eq!(
-                file_extensions::list_extensions(
-                    &c,
-                    "test",
-                    Some(&root),
-                    side,
-                    metric,
-                    Some(&tampered.to_string())
-                )
-                .unwrap_err()
-                .code,
-                "INVALID_CURSOR"
-            );
-            tampered["metric"] = serde_json::json!("files");
-            assert_eq!(
-                file_extensions::list_extensions(
-                    &c,
-                    "test",
-                    Some(&root),
-                    side,
-                    metric,
-                    Some(&tampered.to_string())
-                )
-                .unwrap_err()
-                .code,
-                "INVALID_CURSOR"
-            );
+            for invalid in [
+                ExtensionCursor {
+                    weight: 99,
+                    ..cursor.clone()
+                },
+                ExtensionCursor {
+                    extension: ".missing".into(),
+                    ..cursor.clone()
+                },
+                ExtensionCursor {
+                    rank: usize::MAX,
+                    ..cursor.clone()
+                },
+                ExtensionCursor {
+                    rank: 0,
+                    ..cursor.clone()
+                },
+                ExtensionCursor {
+                    comparison: "other".into(),
+                    ..cursor.clone()
+                },
+            ] {
+                assert_eq!(
+                    file_extensions::list_extensions(
+                        &c,
+                        "test",
+                        Some(root),
+                        side,
+                        metric,
+                        Some(&invalid)
+                    )
+                    .unwrap_err()
+                    .code,
+                    "INVALID_CURSOR"
+                );
+            }
             assert_eq!(
                 file_extensions::list_extensions(
                     &c,
                     "stale",
-                    Some(&root),
+                    Some(root),
                     side,
                     metric,
                     Some(cursor)
@@ -225,10 +216,10 @@ fn all_extension_pages_are_exact_and_cursors_bind_every_scope() {
                 let p = file_extensions::list_extensions(
                     &c,
                     "test",
-                    Some(&root),
+                    Some(root),
                     side,
                     metric,
-                    cursor.as_deref(),
+                    cursor.as_ref(),
                 )
                 .unwrap();
                 assert!(p.rows.len() <= 200);
@@ -252,13 +243,13 @@ fn absent_side_and_empty_directory_have_true_zero_totals() {
         "文件名称,大小,分配\nC:\\zero.py,0,0\n",
     );
     for side in [SnapshotSide::Before, SnapshotSide::After] {
-        let p = page(&c, Some(&id(&c, "C:\\empty\\")), side);
+        let p = page(&c, Some(id(&c, "C:\\empty\\")), side);
         assert!(p.rows.is_empty());
-        assert_eq!(p.total.size, "0");
+        assert_eq!(p.total.size, 0);
         assert_eq!(p.total.files, 0);
     }
     let p = page(&c, None, SnapshotSide::After);
-    assert_eq!(p.total.size, "0");
+    assert_eq!(p.total.size, 0);
     assert_eq!(p.total.files, 1);
     assert_eq!(p.total_extensions, 1);
 }
@@ -293,13 +284,13 @@ fn a_file_scope_never_inherits_descendants_from_the_directory_side() {
         "文件名称,大小,分配\nc:/SWAP.PY/,999,999\nc:/SWAP.PY/child.exe,20,32\n",
     );
     let node = id(&c, "C:\\swap.py");
-    let before = page(&c, Some(&node), SnapshotSide::Before);
-    let after = page(&c, Some(&node), SnapshotSide::After);
-    assert_eq!((before.total.size.as_str(), before.total.files), ("3", 1));
+    let before = page(&c, Some(node), SnapshotSide::Before);
+    let after = page(&c, Some(node), SnapshotSide::After);
+    assert_eq!((before.total.size, before.total.files), (3, 1));
     assert_eq!(before.rows[0].extension, ".py");
-    assert_eq!((after.total.size.as_str(), after.total.files), ("20", 1));
+    assert_eq!((after.total.size, after.total.files), (20, 1));
     assert_eq!(after.rows[0].extension, ".exe");
-    assert_eq!(page(&c, None, SnapshotSide::Before).total.size, "23");
+    assert_eq!(page(&c, None, SnapshotSide::Before).total.size, 23);
 }
 
 #[test]
@@ -311,16 +302,16 @@ fn global_and_directory_totals_preserve_large_extension_cardinality() {
     csv.push_str("C:\\root\\revisited.type0,7,9\n");
     let (_dir, c) = build(&csv, &csv);
     let root = id(&c, "C:\\root\\");
-    for parent in [None, Some(root.as_str())] {
+    for parent in [None, Some(root)] {
         let result = page(&c, parent, SnapshotSide::After);
         assert_eq!(result.total_extensions, 8201);
         assert_eq!(
             (
-                result.total.size.as_str(),
-                result.total.allocated.as_str(),
+                result.total.size,
+                result.total.allocated,
                 result.total.files
             ),
-            ("24610", "32813", 8202)
+            (24610, 32813, 8202)
         );
         let revisited = result
             .rows
@@ -328,12 +319,8 @@ fn global_and_directory_totals_preserve_large_extension_cardinality() {
             .find(|row| row.extension == ".type0")
             .unwrap();
         assert_eq!(
-            (
-                revisited.size.as_str(),
-                revisited.allocated.as_str(),
-                revisited.files
-            ),
-            ("10", "13", 2)
+            (revisited.size, revisited.allocated, revisited.files),
+            (10, 13, 2)
         );
     }
 }
@@ -353,12 +340,12 @@ fn directory_cursor_remains_exact_after_byte_bounded_scope_eviction() {
     }
     let (_dir, c) = build(&csv, &csv);
     let first_id = id(&c, "C:\\root\\d0\\");
-    let first = page(&c, Some(&first_id), SnapshotSide::After);
-    let cursor = first.next_cursor.as_deref().unwrap();
+    let first = page(&c, Some(first_id), SnapshotSide::After);
+    let cursor = first.next_cursor.as_ref().unwrap();
     let expected = file_extensions::list_extensions(
         &c,
         "test",
-        Some(&first_id),
+        Some(first_id),
         SnapshotSide::After,
         Metric::Size,
         Some(cursor),
@@ -368,27 +355,21 @@ fn directory_cursor_remains_exact_after_byte_bounded_scope_eviction() {
     for directory in 1..10 {
         let node = id(&c, &format!("C:\\root\\d{directory}\\"));
         assert_eq!(
-            page(&c, Some(&node), SnapshotSide::After).total_extensions,
+            page(&c, Some(node), SnapshotSide::After).total_extensions,
             450
         );
     }
     let resumed = file_extensions::list_extensions(
         &c,
         "test",
-        Some(&first_id),
+        Some(first_id),
         SnapshotSide::After,
         Metric::Size,
         Some(cursor),
     )
     .unwrap();
-    assert_eq!(
-        serde_json::to_value(&resumed).unwrap(),
-        serde_json::to_value(&expected).unwrap()
-    );
-    assert_eq!(
-        serde_json::to_value(page(&c, Some(&first_id), SnapshotSide::After)).unwrap(),
-        serde_json::to_value(&first).unwrap()
-    );
+    assert_eq!(resumed, expected);
+    assert_eq!(page(&c, Some(first_id), SnapshotSide::After), first);
 }
 
 #[test]
@@ -407,11 +388,7 @@ fn global_totals_include_the_tail_of_a_multi_batch_import() {
         store::build_comparison(&path, &path, "test", &JobControl::default(), &mut |_| {}).unwrap();
     let totals = page(&c, None, SnapshotSide::Before).total;
     assert_eq!(
-        (
-            totals.size.as_str(),
-            totals.allocated.as_str(),
-            totals.files
-        ),
-        ("50015001", "160016", 10_001)
+        (totals.size, totals.allocated, totals.files),
+        (50015001, 160016, 10_001)
     );
 }

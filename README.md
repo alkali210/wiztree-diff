@@ -1,6 +1,6 @@
 # WizTree Diff
 
-Windows 本地 WizTree CSV 快照对比工具。界面和数据处理均用 Rust 实现，使用 GPUI 绘制窗口、目录树与全局占用图。
+Windows x64 本地 WizTree CSV 快照对比工具。Rust 与 GPUI 在同一进程中完成比较和绘制，独立 EXE 无需安装 Node.js 或 WebView2。默认使用浅色界面，可切换深色或跟随系统。
 
 ## 使用
 
@@ -21,6 +21,7 @@ pnpm test
 pnpm test:desktop
 pnpm build
 pnpm bundle:nsis
+pnpm test:installer
 ```
 
 EXE 位于 `src-tauri/target/release/`，安装包位于其 `bundle/nsis/` 子目录。

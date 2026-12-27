@@ -1,5 +1,5 @@
 //! Paged tree state. A load belongs to one expanded branch, not to the selected row.
-use super::{ChildPage, ChildRow, ChildSort, LocatedChildPage};
+use super::{ChildCursor, ChildPage, ChildRow, ChildSort, NodeId, PAGE_SIZE, WORKSPACE};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
@@ -8,21 +8,21 @@ use std::{
 pub const LIMIT: usize = 10_000;
 struct Load {
     serial: u64,
-    start: usize,
+    first: bool,
     replace: bool,
 }
 
 #[derive(Default)]
 pub struct Branch {
     rows: BTreeMap<usize, Rc<ChildRow>>,
-    next: Option<String>,
+    next: Option<ChildCursor>,
     // Position after the last page even if some rows have since been evicted.
     end: usize,
     pending: Option<Load>,
     error: Option<(String, bool)>,
 }
 impl Branch {
-    fn insert(&mut self, start: usize, rows: Vec<ChildRow>, next: Option<String>) {
+    fn insert(&mut self, start: usize, rows: Vec<ChildRow>, next: Option<ChildCursor>) {
         let end = start + rows.len();
         if self.end <= end {
             self.end = end;
@@ -36,7 +36,7 @@ impl Branch {
 pub enum Line {
     Node(Rc<ChildRow>, usize),
     Action {
-        parent: String,
+        parent: NodeId,
         text: String,
         first: bool,
         enabled: bool,
@@ -55,12 +55,12 @@ pub struct Tree {
     pub sort: ChildSort,
     pub changed: bool,
     pub lines: Vec<Line>,
-    pub open: HashMap<String, Branch>,
+    pub open: HashMap<NodeId, Branch>,
     serial: u64,
     pub navigation: u64,
     pub scroll: gpui::UniformListScrollHandle,
     pub horizontal: gpui::ScrollHandle,
-    pub restore: HashSet<String>,
+    pub restore: HashSet<NodeId>,
     pub hint: Option<String>,
 }
 impl Tree {
@@ -70,8 +70,8 @@ impl Tree {
             let mut restore: HashSet<_> = self
                 .open
                 .keys()
-                .filter(|k| !k.is_empty())
-                .cloned()
+                .copied()
+                .filter(|&k| k != WORKSPACE)
                 .collect();
             for key in self.restore.drain() {
                 if restore.len() == LIMIT {
@@ -88,18 +88,18 @@ impl Tree {
         self.hint = None;
         self.scroll = gpui::UniformListScrollHandle::new();
     }
-    pub fn index(&self, id: &str) -> Option<usize> {
+    pub fn index(&self, id: NodeId) -> Option<usize> {
         self.lines
             .iter()
             .position(|l| l.node().is_some_and(|r| r.node_id == id))
     }
-    pub fn close(&mut self, id: &str) {
+    pub fn close(&mut self, id: NodeId) {
         self.navigation += 1;
         self.remove_branch(id);
         self.flatten();
     }
-    fn remove_branch(&mut self, id: &str) {
-        let mut stack = vec![id.to_owned()];
+    fn remove_branch(&mut self, id: NodeId) {
+        let mut stack = vec![id];
         while let Some(parent) = stack.pop() {
             self.restore.remove(&parent);
             if let Some(branch) = self.open.remove(&parent) {
@@ -108,13 +108,13 @@ impl Tree {
                         .rows
                         .values()
                         .filter(|r| self.open.contains_key(&r.node_id))
-                        .map(|r| r.node_id.clone()),
+                        .map(|r| r.node_id),
                 );
             }
         }
     }
-    pub fn start(&mut self, id: &str, first: bool) -> Option<(u64, Option<String>)> {
-        let branch = self.open.entry(id.into()).or_default();
+    pub fn start(&mut self, id: NodeId, first: bool) -> Option<(u64, Option<ChildCursor>)> {
+        let branch = self.open.entry(id).or_default();
         if branch.pending.is_some() {
             return None;
         }
@@ -128,7 +128,7 @@ impl Tree {
         }
         branch.pending = Some(Load {
             serial: self.serial,
-            start: if first { 0 } else { branch.end },
+            first,
             replace,
         });
         branch.error = None;
@@ -136,8 +136,8 @@ impl Tree {
         self.flatten();
         Some((self.serial, cursor))
     }
-    pub fn finish(&mut self, id: &str, serial: u64, result: Result<ChildPage, String>) -> bool {
-        let Some(branch) = self.open.get_mut(id) else {
+    pub fn finish(&mut self, id: NodeId, serial: u64, result: Result<ChildPage, String>) -> bool {
+        let Some(branch) = self.open.get_mut(&id) else {
             return false;
         };
         if branch
@@ -156,27 +156,26 @@ impl Tree {
                         .rows
                         .values()
                         .filter(|r| r.expandable)
-                        .map(|r| r.node_id.clone())
+                        .map(|r| r.node_id)
                         .collect();
                     branch.rows.clear();
                     branch.end = 0;
                 }
-                branch.insert(load.start, page.rows, page.next_cursor);
+                branch.insert(page.start, page.rows, page.next_cursor);
                 if !old.is_empty() {
-                    let retained: HashSet<_> =
-                        branch.rows.values().map(|r| r.node_id.clone()).collect();
+                    let retained: HashSet<_> = branch.rows.values().map(|r| r.node_id).collect();
                     for k in old {
                         if !retained.contains(&k) {
-                            self.remove_branch(&k);
+                            self.remove_branch(k);
                         }
                     }
                 }
             }
-            Err(e) => branch.error = Some((e, load.start == 0)),
+            Err(e) => branch.error = Some((e, load.first)),
         }
         true
     }
-    pub fn merge(&mut self, plan: Vec<(String, LocatedChildPage)>) {
+    pub fn merge(&mut self, plan: Vec<(NodeId, ChildPage)>) {
         for (parent, page) in plan {
             let b = self.open.entry(parent).or_default();
             b.error = None;
@@ -185,13 +184,13 @@ impl Tree {
             if let Some(load) = &mut b.pending {
                 load.replace = false;
             }
-            b.insert(page.start as usize, page.rows, page.next_cursor);
+            b.insert(page.start, page.rows, page.next_cursor);
         }
     }
 
     /// Protect the current selection, the newly loaded page and their ancestors.
     /// Release oldest rows with no expanded descendants before collapsing a branch.
-    pub fn trim(&mut self, parent: &str, target: Option<&str>) {
+    pub fn trim(&mut self, parent: NodeId, target: Option<NodeId>) {
         let n: usize = self.open.values().map(|b| b.rows.len()).sum();
         if n <= LIMIT {
             return;
@@ -200,8 +199,8 @@ impl Tree {
         let mut parents = HashMap::new();
         for (p, b) in &self.open {
             for r in b.rows.values() {
-                if self.open.contains_key(&r.node_id) || Some(r.node_id.as_str()) == target {
-                    parents.insert(r.node_id.clone(), p.clone());
+                if self.open.contains_key(&r.node_id) || Some(r.node_id) == target {
+                    parents.insert(r.node_id, *p);
                 }
             }
         }
@@ -210,28 +209,28 @@ impl Tree {
         for id in target.into_iter().chain([parent]) {
             let mut chain = Vec::new();
             let mut node = id;
-            while !node.is_empty() && !needed.contains(node) {
-                chain.push(node.to_owned());
-                let Some(p) = parents.get(node) else { break };
+            while node != WORKSPACE && !needed.contains(&node) {
+                chain.push(node);
+                let Some(&p) = parents.get(&node) else { break };
                 node = p;
             }
             if needed.len() + chain.len() <= LIMIT {
                 needed.extend(chain);
             }
         }
-        if parent.is_empty() || needed.contains(parent) {
-            if let Some(b) = self.open.get(parent) {
-                for r in b.rows.values().rev().take(200) {
+        if parent == WORKSPACE || needed.contains(&parent) {
+            if let Some(b) = self.open.get(&parent) {
+                for r in b.rows.values().rev().take(PAGE_SIZE) {
                     if needed.len() >= LIMIT {
                         break;
                     }
-                    needed.insert(r.node_id.clone());
+                    needed.insert(r.node_id);
                 }
             }
         }
         let mut remove = n - LIMIT;
         let mut closed = Vec::new();
-        let expanded: HashSet<_> = self.open.keys().cloned().collect();
+        let expanded: HashSet<_> = self.open.keys().copied().collect();
         for allow_collapse in [false, true] {
             for b in self.open.values_mut() {
                 b.rows.retain(|_, r| {
@@ -242,7 +241,7 @@ impl Tree {
                         if !allow_collapse {
                             return true;
                         }
-                        closed.push(r.node_id.clone());
+                        closed.push(r.node_id);
                     }
                     remove -= 1;
                     false
@@ -256,7 +255,7 @@ impl Tree {
             }
         }
         for id in closed {
-            self.remove_branch(&id);
+            self.remove_branch(id);
         }
         self.hint = Some("已回收部分行，可从首页重载".into());
     }
@@ -264,25 +263,27 @@ impl Tree {
     pub fn flatten(&mut self) {
         self.lines.clear();
         enum Step<'a> {
-            Branch(&'a str, usize),
+            Branch(NodeId, usize),
             Row(&'a Rc<ChildRow>, usize),
             Action(Line),
         }
-        let mut stack = vec![Step::Branch("", 0)];
+        let mut stack = vec![Step::Branch(WORKSPACE, 0)];
         while let Some(step) = stack.pop() {
             match step {
                 Step::Action(l) => self.lines.push(l),
                 Step::Row(row, depth) => {
                     self.lines.push(Line::Node(row.clone(), depth));
                     if self.open.contains_key(&row.node_id) {
-                        stack.push(Step::Branch(&row.node_id, depth + 1))
+                        stack.push(Step::Branch(row.node_id, depth + 1))
                     }
                 }
                 Step::Branch(id, depth) => {
-                    let Some(b) = self.open.get(id) else { continue };
+                    let Some(b) = self.open.get(&id) else {
+                        continue;
+                    };
                     let action = |text: String, first, enabled| {
                         Step::Action(Line::Action {
-                            parent: id.into(),
+                            parent: id,
                             text,
                             first,
                             enabled,
@@ -315,7 +316,7 @@ mod tests {
     use wiztree_diff_lib::types::Status;
     fn row(n: usize) -> ChildRow {
         ChildRow {
-            node_id: format!("n{n}"),
+            node_id: n as NodeId,
             name: n.to_string(),
             expandable: true,
             status: Status::Modified,
@@ -324,19 +325,38 @@ mod tests {
             child_count: 0,
             before: None,
             after: None,
-            size_delta: "1".into(),
-            allocated_delta: "0".into(),
+            size_delta: 1,
+            allocated_delta: 0,
+        }
+    }
+    fn boundary(rank: usize) -> ChildCursor {
+        ChildCursor {
+            comparison: "tree".into(),
+            parent: None,
+            changes_only: false,
+            sort: ChildSort::default(),
+            rank,
+            node: (rank + 1) as NodeId,
         }
     }
     fn page(start: usize, n: usize) -> ChildPage {
         ChildPage {
+            start: start - 1,
             rows: (start..start + n).map(row).collect(),
-            next_cursor: Some((start + n).to_string()),
+            next_cursor: Some(boundary(start + n - 1)),
             total_children: 12_000,
         }
     }
-    fn apply(t: &mut Tree, p: &str, start: usize, n: usize) {
-        let first = start == 1 || !t.open.contains_key(p);
+    fn only_child(id: usize) -> ChildPage {
+        ChildPage {
+            start: 0,
+            rows: vec![row(id)],
+            next_cursor: None,
+            total_children: 1,
+        }
+    }
+    fn apply(t: &mut Tree, p: NodeId, start: usize, n: usize) {
+        let first = start == 1 || !t.open.contains_key(&p);
         let (seq, _) = t.start(p, first).unwrap();
         assert!(t.finish(p, seq, Ok(page(start, n))));
         t.trim(p, None);
@@ -345,37 +365,37 @@ mod tests {
     #[test]
     fn concurrent_loads_are_per_folder_and_closing_invalidates_only_that_folder() {
         let mut t = Tree::default();
-        apply(&mut t, "", 1, 2);
-        let (first, _) = t.start("n1", true).unwrap();
-        let (other, _) = t.start("n2", true).unwrap();
-        t.close("n1");
-        let (new, _) = t.start("n1", true).unwrap();
-        assert!(t.finish("n2", other, Ok(page(5, 1))));
-        assert!(!t.finish("n1", first, Ok(page(3, 1))));
-        assert!(t.finish("n1", new, Ok(page(4, 1))));
+        apply(&mut t, WORKSPACE, 1, 2);
+        let (first, _) = t.start(1, true).unwrap();
+        let (other, _) = t.start(2, true).unwrap();
+        t.close(1);
+        let (new, _) = t.start(1, true).unwrap();
+        assert!(t.finish(2, other, Ok(only_child(5))));
+        assert!(!t.finish(1, first, Ok(only_child(3))));
+        assert!(t.finish(1, new, Ok(only_child(4))));
         t.flatten();
-        assert_eq!(t.index("n3"), None);
-        assert_eq!(t.index("n4"), Some(1));
-        assert!(t.index("n5").unwrap() > t.index("n2").unwrap());
-        t.close("n1");
-        assert_eq!(t.index("n5"), Some(2));
+        assert_eq!(t.index(3), None);
+        assert_eq!(t.index(4), Some(1));
+        assert!(t.index(5).unwrap() > t.index(2).unwrap());
+        t.close(1);
+        assert_eq!(t.index(5), Some(2));
     }
     #[test]
     fn filter_or_new_comparison_invalidates_in_flight_even_if_keys_repeat() {
         let mut t = Tree::default();
-        let (old, _) = t.start("", true).unwrap();
+        let (old, _) = t.start(WORKSPACE, true).unwrap();
         t.reset(false);
-        apply(&mut t, "", 1, 1);
-        assert!(!t.finish("", old, Ok(page(10, 2))));
-        assert!(t.index("n1").is_some());
+        apply(&mut t, WORKSPACE, 1, 1);
+        assert!(!t.finish(WORKSPACE, old, Ok(page(10, 2))));
+        assert!(t.index(1).is_some());
     }
     #[test]
     fn tail_jump_allows_first_then_forward_again() {
         let mut t = Tree::default();
-        apply(&mut t, "", 1, 200);
+        apply(&mut t, WORKSPACE, 1, 200);
         t.merge(vec![(
-            "".into(),
-            LocatedChildPage {
+            WORKSPACE,
+            ChildPage {
                 start: 1000,
                 rows: vec![row(1001)],
                 next_cursor: None,
@@ -383,47 +403,47 @@ mod tests {
             },
         )]);
         t.flatten();
-        assert!(t.index("n1001").is_some());
+        assert!(t.index(1001).is_some());
         assert!(matches!(
             t.lines.first(),
             Some(Line::Action { first: true, .. })
         ));
-        apply(&mut t, "", 1, 200);
-        let (_, cursor) = t.start("", false).unwrap();
-        assert_eq!(cursor.as_deref(), Some("201"));
+        apply(&mut t, WORKSPACE, 1, 200);
+        let (_, cursor) = t.start(WORKSPACE, false).unwrap();
+        assert_eq!(cursor, Some(boundary(200)));
     }
     #[test]
     fn cache_eviction_preserves_forward_paging_and_current_ancestors() {
         let mut t = Tree::default();
         for start in (1..=10_600).step_by(200) {
-            apply(&mut t, "", start, 200);
+            apply(&mut t, WORKSPACE, start, 200);
         }
-        assert_eq!(t.open[""].rows.len(), LIMIT);
-        assert!(t.index("n10600").is_some());
-        assert!(t.index("n1").is_none());
-        let (id, cursor) = t.start("", false).unwrap();
-        assert_eq!(cursor.as_deref(), Some("10601"));
-        assert!(t.finish("", id, Ok(page(10601, 200))));
-        t.trim("", Some("n601"));
+        assert_eq!(t.open[&WORKSPACE].rows.len(), LIMIT);
+        assert!(t.index(10600).is_some());
+        assert!(t.index(1).is_none());
+        let (id, cursor) = t.start(WORKSPACE, false).unwrap();
+        assert_eq!(cursor, Some(boundary(10600)));
+        assert!(t.finish(WORKSPACE, id, Ok(page(10601, 200))));
+        t.trim(WORKSPACE, Some(601));
         t.flatten();
-        assert!(t.index("n601").is_some());
-        assert!(t.index("n10800").is_some());
-        assert_eq!(t.open[""].rows.len(), LIMIT);
+        assert!(t.index(601).is_some());
+        assert!(t.index(10800).is_some());
+        assert_eq!(t.open[&WORKSPACE].rows.len(), LIMIT);
     }
 
     #[test]
     fn reveal_and_next_page_merge_by_rank_in_either_order() {
         for reveal_first in [true, false] {
             let mut t = Tree::default();
-            apply(&mut t, "", 1, 200);
-            let (id, _) = t.start("", false).unwrap();
+            apply(&mut t, WORKSPACE, 1, 200);
+            let (id, _) = t.start(WORKSPACE, false).unwrap();
             let reveal = |t: &mut Tree| {
                 t.merge(vec![(
-                    "".into(),
-                    LocatedChildPage {
+                    WORKSPACE,
+                    ChildPage {
                         start: 800,
                         rows: vec![row(801)],
-                        next_cursor: Some("802".into()),
+                        next_cursor: Some(boundary(801)),
                         total_children: 1200,
                     },
                 )])
@@ -431,48 +451,48 @@ mod tests {
             if reveal_first {
                 reveal(&mut t);
             }
-            assert!(t.finish("", id, Ok(page(201, 200))));
+            assert!(t.finish(WORKSPACE, id, Ok(page(201, 200))));
             if !reveal_first {
                 reveal(&mut t);
             }
             t.flatten();
-            assert_eq!(t.open[""].rows[&200].node_id, "n201");
-            assert_eq!(t.open[""].rows[&800].node_id, "n801");
-            assert_eq!(t.start("", false).unwrap().1.as_deref(), Some("802"));
+            assert_eq!(t.open[&WORKSPACE].rows[&200].node_id, 201);
+            assert_eq!(t.open[&WORKSPACE].rows[&800].node_id, 801);
+            assert_eq!(t.start(WORKSPACE, false).unwrap().1, Some(boundary(801)));
         }
     }
     #[test]
     fn a_reload_requested_before_reveal_cannot_unselect_its_target() {
         let mut t = Tree::default();
-        apply(&mut t, "", 1, 200);
-        let (id, _) = t.start("", true).unwrap();
+        apply(&mut t, WORKSPACE, 1, 200);
+        let (id, _) = t.start(WORKSPACE, true).unwrap();
         t.merge(vec![(
-            "".into(),
-            LocatedChildPage {
+            WORKSPACE,
+            ChildPage {
                 start: 600,
                 rows: vec![row(601)],
                 next_cursor: None,
                 total_children: 601,
             },
         )]);
-        assert!(t.finish("", id, Ok(page(1, 200))));
+        assert!(t.finish(WORKSPACE, id, Ok(page(1, 200))));
         t.flatten();
-        assert!(t.index("n601").is_some());
-        assert!(t.start("", false).is_none());
+        assert!(t.index(601).is_some());
+        assert!(t.start(WORKSPACE, false).is_none());
     }
     #[test]
     fn even_deep_expansion_cannot_exceed_budget() {
         let mut t = Tree::default();
-        let mut parent = String::new();
+        let mut parent = WORKSPACE;
         for i in 1..=LIMIT + 2 {
             let mut b = Branch::default();
             b.insert(0, vec![row(i)], None);
             t.open.insert(parent, b);
-            parent = format!("n{i}");
+            parent = i as NodeId;
         }
-        t.trim(&parent, Some("n9999"));
+        t.trim(parent, Some(9999));
         t.flatten();
-        assert_eq!(t.index("n9999"), Some(9998));
+        assert_eq!(t.index(9999), Some(9998));
         assert!(t.open.values().map(|b| b.rows.len()).sum::<usize>() <= LIMIT);
     }
 }

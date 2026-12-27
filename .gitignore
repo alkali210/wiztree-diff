@@ -1,7 +1,5 @@
 node_modules/
-dist/
+/.tools/NSIS/
 src-tauri/target/
 .tmp/
-src-tauri/gen/
-*.tsbuildinfo
 example-csv/

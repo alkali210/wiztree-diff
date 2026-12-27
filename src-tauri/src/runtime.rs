@@ -15,7 +15,8 @@ use std::{
 };
 
 struct Job {
-    summary: JobSummary,
+    id: String,
+    progress: Progress,
     control: Arc<JobControl>,
 }
 struct LayoutHandle {
@@ -42,6 +43,9 @@ fn locked<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     mutex
         .lock()
         .map_err(|_| ApiError::new("INTERNAL_ERROR", "运行时锁异常，请重新启动应用"))
+}
+fn stale_job() -> ApiError {
+    ApiError::new("STALE_JOB", "任务不存在或已过期")
 }
 fn stale_comparison() -> ApiError {
     ApiError::new("STALE_COMPARISON", "对比不可用或已被替换，请刷新")
@@ -73,51 +77,36 @@ impl AppState {
     pub fn start_job(&self, id: &str) -> Result<Arc<JobControl>> {
         let control = Arc::new(JobControl::new());
         let mut runtime = locked(&self.runtime)?;
-        if runtime
-            .job
-            .as_ref()
-            .is_some_and(|job| job.summary.state == "running")
-        {
+        if runtime.job.is_some() {
             return Err(ApiError::new("JOB_RUNNING", "已有导入任务正在运行"));
         }
         runtime.job = Some(Job {
-            summary: JobSummary {
-                job_id: id.into(),
-                state: "running".into(),
-                phase: "before".into(),
-                bytes_read: "0".into(),
-                total_bytes: "0".into(),
-                rows: 0,
-                comparison_id: None,
-                error: None,
-            },
+            id: id.into(),
+            progress: Progress::default(),
             control: control.clone(),
         });
         Ok(control)
     }
     pub fn cancel_job(&self, id: &str) -> Result<()> {
         let runtime = locked(&self.runtime)?;
-        let job = runtime
-            .job
-            .as_ref()
-            .filter(|job| job.summary.job_id == id)
-            .ok_or_else(|| ApiError::new("STALE_JOB", "任务不存在或已过期"))?;
-        // Publication checks this flag while holding this same lock. Whichever
-        // operation obtains the lock first determines cancellation versus ready.
-        if job.summary.state == "running" {
+        // Publication and cancellation use the same lock. A late click after
+        // publication is harmless and must not cancel another import.
+        if let Some(job) = &runtime.job {
+            if job.id != id {
+                return Err(stale_job());
+            }
             job.control.cancel();
         }
         Ok(())
     }
-    pub fn job(&self, job_id: &str) -> Result<JobSummary> {
+    pub fn progress(&self, id: &str) -> Result<Progress> {
         let runtime = locked(&self.runtime)?;
-        Ok(runtime
+        runtime
             .job
             .as_ref()
-            .filter(|job| job.summary.job_id == job_id)
-            .ok_or_else(|| ApiError::new("STALE_JOB", "任务不存在或已过期"))?
-            .summary
-            .clone())
+            .filter(|job| job.id == id)
+            .map(|job| job.progress)
+            .ok_or_else(stale_job)
     }
 
     /// Run on a worker thread. The final job state is published under the cancellation lock.
@@ -127,31 +116,22 @@ impl AppState {
         control: Arc<JobControl>,
         before: &Path,
         after: &Path,
-    ) -> Result<JobSummary> {
+    ) -> Result<Option<ComparisonSummary>> {
         let mut last_update = Instant::now() - Duration::from_secs(1);
-        let mut last_phase: &'static str = "";
+        let mut last_phase = None;
         let mut progress = |progress: Progress| {
-            let phase_changed = progress.phase != last_phase;
+            let phase_changed = Some(progress.phase) != last_phase;
             let completed = progress.total_bytes > 0 && progress.bytes_read >= progress.total_bytes;
             if !phase_changed && !completed && last_update.elapsed() < Duration::from_millis(100) {
                 return;
             }
-            last_phase = progress.phase;
+            last_phase = Some(progress.phase);
             last_update = Instant::now();
             let Ok(mut runtime) = self.runtime.lock() else {
                 return;
             };
-            if let Some(job) = runtime
-                .job
-                .as_mut()
-                .filter(|job| job.summary.job_id == task_id)
-            {
-                if phase_changed {
-                    job.summary.phase = progress.phase.to_owned();
-                }
-                job.summary.bytes_read = progress.bytes_read.to_string();
-                job.summary.total_bytes = progress.total_bytes.to_string();
-                job.summary.rows = progress.rows;
+            if let Some(job) = runtime.job.as_mut().filter(|job| job.id == task_id) {
+                job.progress = progress;
             }
         };
         let result =
@@ -159,48 +139,36 @@ impl AppState {
 
         self.finish_job(&task_id, result)
     }
-    fn finish_job(&self, id: &str, result: Result<Arc<Comparison>>) -> Result<JobSummary> {
+    fn finish_job(
+        &self,
+        id: &str,
+        result: Result<Arc<Comparison>>,
+    ) -> Result<Option<ComparisonSummary>> {
         let mut runtime = locked(&self.runtime)?;
+        if runtime.job.as_ref().is_none_or(|job| job.id != id) {
+            return Err(stale_job());
+        }
         let job = runtime
             .job
-            .as_ref()
-            .filter(|job| job.summary.job_id == id && job.summary.state == "running")
-            .ok_or_else(|| ApiError::new("STALE_JOB", "任务不存在或已过期"))?;
-        let cancelled = job.control.cancelled.load(Ordering::Acquire)
-            || result
-                .as_ref()
-                .is_err_and(|error| error.code == "CANCELLED");
-        let mut retired_comparison = None;
-        let mut retired_layouts = [None, None];
-        let mut discarded = None;
-        let (state, error, comparison_id) = match result {
-            Ok(comparison) if !cancelled => {
-                retired_comparison = runtime.active.replace(comparison);
-                if let Some(pending) = runtime.pending_layout.take() {
-                    pending.control.cancel();
-                }
-                retired_layouts = [runtime.layouts.pop_front(), runtime.layouts.pop_front()];
-                ("ready", None, Some(id.to_owned()))
-            }
-            Ok(comparison) => {
-                discarded = Some(comparison);
-                ("cancelled", None, None)
-            }
-            Err(_) if cancelled => ("cancelled", None, None),
-            Err(error) => ("failed", Some(error), None),
-        };
-        let job = runtime
-            .job
-            .as_mut()
-            .expect("job checked under the same lock");
-        job.summary.state = state.into();
-        job.summary.error = error;
-        job.summary.comparison_id = comparison_id;
-        let summary = job.summary.clone();
+            .take()
+            .expect("active import checked under lock");
+        if job.control.cancelled.load(Ordering::Acquire)
+            || result.as_ref().is_err_and(|e| e.code == "CANCELLED")
+        {
+            drop(runtime);
+            return Ok(None);
+        }
+        let comparison = result?;
+        comparison.check_id(id)?;
+        let retired = runtime.active.replace(comparison.clone());
+        if let Some(pending) = runtime.pending_layout.take() {
+            pending.control.cancel();
+        }
+        let layouts = std::mem::take(&mut runtime.layouts);
         drop(runtime);
-        // Deallocating a large comparison or layout is also outside the short lock.
-        drop((retired_comparison, retired_layouts, discarded));
-        Ok(summary)
+        // Deallocating a large comparison or layout is outside the short lock.
+        drop((retired, layouts));
+        Ok(Some(comparison.summary.clone()))
     }
     pub fn begin_layout(
         &self,
@@ -349,9 +317,13 @@ impl AppState {
         {
             return Ok(());
         }
-        // Empty handles cancel an unmounted/invalidated pending view. Frontend
-        // orders this cancellation before requesting the replacement view.
-        if layout_id.is_empty() {
+        // A stale view may finish after its replacement was requested.
+        // Only release the specific request, whether pending or already rendered.
+        if runtime
+            .pending_layout
+            .as_ref()
+            .is_some_and(|p| p.id == layout_id)
+        {
             if let Some(pending) = runtime.pending_layout.take() {
                 pending.control.cancel();
             }
@@ -403,8 +375,7 @@ mod tests {
     fn publish(state: &AppState, id: &str) {
         state.start_job(id).unwrap();
         let summary = state.finish_job(id, Ok(comparison(id))).unwrap();
-        assert_eq!(summary.state, "ready");
-        assert_eq!(summary.comparison_id.as_deref(), Some(id));
+        assert_eq!(summary.unwrap().comparison_id, id);
     }
     fn frame(state: &AppState, id: &str, metric: Metric, mode: ChartMode) -> FullTreemapData {
         let (comparison, layout_id, control) = state.begin_layout(id).unwrap();
@@ -434,9 +405,7 @@ mod tests {
         let built = comparison("new");
         state.cancel_job("new").unwrap();
         let summary = state.finish_job("new", Ok(built)).unwrap();
-        assert_eq!(summary.state, "cancelled");
-        assert!(summary.error.is_none());
-        assert!(summary.comparison_id.is_none());
+        assert!(summary.is_none());
         assert!(Arc::ptr_eq(&old, &state.comparison("old").unwrap()));
         assert!(state.comparison("new").is_err());
     }
@@ -448,17 +417,8 @@ mod tests {
         state.finish_job("new", Ok(comparison("new"))).unwrap();
         state.cancel_job("new").unwrap();
         assert!(state.comparison("old").is_err());
-        assert_eq!(state.comparison("new").unwrap().summary.before.size, "11");
-        assert_eq!(
-            locked(&state.runtime)
-                .unwrap()
-                .job
-                .as_ref()
-                .unwrap()
-                .summary
-                .state,
-            "ready"
-        );
+        assert_eq!(state.comparison("new").unwrap().summary.before.size, 11);
+        assert!(state.progress("new").is_err());
     }
     #[test]
     fn failed_real_import_preserves_previous_comparison_and_layout() {
@@ -470,9 +430,8 @@ mod tests {
         let missing = directory.path().join("missing.csv");
         let result =
             store::build_comparison(&missing, &missing, "new", &control, &mut |_| {}).map(Arc::new);
-        let summary = state.finish_job("new", result).unwrap();
-        assert_eq!(summary.state, "failed");
-        assert!(summary.error.is_some());
+        let error = state.finish_job("new", result).unwrap_err();
+        assert!(!error.message.is_empty());
         assert!(state.comparison("old").is_ok());
         assert!(state.layout("old", &old_frame.layout_id).is_ok());
     }
@@ -509,6 +468,8 @@ mod tests {
             state.begin_layout("current").unwrap();
         let (comparison, id, control) = state.begin_layout("current").unwrap();
         assert!(obsolete_control.check().is_err());
+        state.release_layout("current", &obsolete_id).unwrap();
+        control.check().unwrap();
         assert!(state
             .render_layout(
                 obsolete_comparison,
@@ -538,7 +499,7 @@ mod tests {
         state.release_layout("current", &second.layout_id).unwrap();
         assert!(state.layout("current", &second.layout_id).is_err());
         let (comparison, id, control) = state.begin_layout("current").unwrap();
-        state.release_layout("current", "").unwrap();
+        state.release_layout("current", &id).unwrap();
         assert!(state
             .render_layout(comparison, id, control, Metric::Size, ChartMode::After, 0)
             .is_err());
@@ -564,10 +525,18 @@ mod tests {
         let gate = locked(&state.render).unwrap();
         let (comparison, id, control) = state.begin_layout("current").unwrap();
         let worker_state = state.clone();
+        let request = id.clone();
         let worker = std::thread::spawn(move || {
-            worker_state.render_layout(comparison, id, control, Metric::Size, ChartMode::After, 0)
+            worker_state.render_layout(
+                comparison,
+                request,
+                control,
+                Metric::Size,
+                ChartMode::After,
+                0,
+            )
         });
-        state.release_layout("current", "").unwrap();
+        state.release_layout("current", &id).unwrap();
         assert!(state.comparison("current").is_ok());
         drop(gate);
         assert_eq!(worker.join().unwrap().unwrap_err().code, "CANCELLED");
@@ -589,16 +558,16 @@ mod tests {
         barrier.wait();
         let summary = state.finish_job("new", Ok(built)).unwrap();
         canceller.join().unwrap();
-        match summary.state.as_str() {
-            "ready" => {
+        match summary {
+            Some(created) => {
+                assert_eq!(created.comparison_id, "new");
                 assert!(state.comparison("new").is_ok());
                 assert!(state.comparison("old").is_err());
             }
-            "cancelled" => {
+            None => {
                 assert!(state.comparison("old").is_ok());
                 assert!(state.comparison("new").is_err());
             }
-            other => panic!("unexpected terminal state: {other}"),
         }
     }
 }

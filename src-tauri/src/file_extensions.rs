@@ -1,9 +1,7 @@
 use crate::{
-    diff,
-    store::{self, Comparison, ExtensionStat, NodeId},
+    store::{self, Comparison, ExtensionStat},
     types::*,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
@@ -206,6 +204,111 @@ fn scope(
         .insert(key, value))
 }
 
+fn item(stat: &ExtensionStat) -> ExtensionItem {
+    ExtensionItem {
+        extension: stat.extension.clone(),
+        size: stat.size,
+        allocated: stat.allocated,
+        files: stat.files,
+    }
+}
+fn warnings() -> Vec<String> {
+    vec![
+        "按实际文件路径汇总；不使用目录导出汇总，不按 MFT 去重；缺失父目录会中断目录范围汇总"
+            .into(),
+    ]
+}
+pub fn list_extensions(
+    comparison: &Comparison,
+    comparison_id: &str,
+    parent: Option<NodeId>,
+    side: SnapshotSide,
+    metric: Metric,
+    cursor: Option<&ExtensionCursor>,
+) -> Result<ExtensionPage> {
+    comparison.check_id(comparison_id)?;
+    if let Some(id) = parent {
+        comparison.check_node(id)?;
+    }
+    let node = parent.unwrap_or(0);
+    if let Some(c) = cursor {
+        if c.comparison != comparison_id
+            || c.parent != parent
+            || c.side != side
+            || c.metric != metric
+        {
+            return Err(ApiError::new("INVALID_CURSOR", "分页游标范围不匹配"));
+        }
+    }
+    let index = match side {
+        SnapshotSide::Before => 0,
+        SnapshotSide::After => 1,
+    };
+    let allocated = matches!(metric, Metric::Allocated);
+    if node != 0 {
+        if let Some(entry) = comparison
+            .entry(node, index)
+            .filter(|e| e.kind == NodeKind::File)
+        {
+            if cursor.is_some() {
+                return Err(ApiError::new("INVALID_CURSOR", "文件范围没有后续分页"));
+            }
+            return Ok(ExtensionPage {
+                rows: vec![ExtensionItem {
+                    extension: comparison.extension(node).into(),
+                    size: entry.size,
+                    allocated: entry.allocated,
+                    files: 1,
+                }],
+                number: 1,
+                previous_cursor: None,
+                next_cursor: None,
+                total_extensions: 1,
+                total: [entry.size, entry.allocated, 1].into(),
+                warnings: warnings(),
+            });
+        }
+    }
+    let stats = scope(comparison, index, node, allocated)?;
+    let start = if let Some(c) = cursor {
+        if c.rank >= stats.len() || !c.rank.is_multiple_of(PAGE_SIZE) {
+            return Err(ApiError::new("INVALID_CURSOR", "分页游标位置无效"));
+        }
+        let stat = stats.get(comparison, index, c.rank);
+        if stat.extension != c.extension || weight(stat, allocated) != c.weight {
+            return Err(ApiError::new("INVALID_CURSOR", "分页游标排序键无效"));
+        }
+        c.rank
+    } else {
+        0
+    };
+    let end = (start + PAGE_SIZE).min(stats.len());
+    let rows = (start..end)
+        .map(|i| item(stats.get(comparison, index, i)))
+        .collect();
+    let cursor_at = |rank| {
+        let stat = stats.get(comparison, index, rank);
+        ExtensionCursor {
+            comparison: comparison_id.into(),
+            parent,
+            side,
+            metric,
+            rank,
+            weight: weight(stat, allocated),
+            extension: stat.extension.clone(),
+        }
+    };
+    Ok(ExtensionPage {
+        number: start / PAGE_SIZE + 1,
+        rows,
+        previous_cursor: start.checked_sub(PAGE_SIZE).map(cursor_at),
+        next_cursor: (end < stats.len()).then(|| cursor_at(end)),
+        total_extensions: stats.len() as u64,
+        total: stats.total.into(),
+        warnings: warnings(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,152 +351,4 @@ mod tests {
             }
         }
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cursor {
-    comparison: String,
-    parent: Option<String>,
-    side: SnapshotSide,
-    metric: Metric,
-    weight: u64,
-    extension: String,
-}
-fn item(stat: &ExtensionStat) -> ExtensionItem {
-    ExtensionItem {
-        extension: stat.extension.clone(),
-        size: stat.size.to_string(),
-        allocated: stat.allocated.to_string(),
-        files: stat.files,
-    }
-}
-fn value([size, allocated, files]: [u64; 3]) -> TypeValue {
-    TypeValue {
-        size: size.to_string(),
-        allocated: allocated.to_string(),
-        files,
-    }
-}
-fn warnings() -> Vec<String> {
-    vec![
-        "按实际文件路径汇总；不使用目录导出汇总，不按 MFT 去重；缺失父目录会中断目录范围汇总"
-            .into(),
-    ]
-}
-pub fn list_extensions(
-    comparison: &Comparison,
-    comparison_id: &str,
-    parent: Option<&str>,
-    side: SnapshotSide,
-    metric: Metric,
-    cursor: Option<&str>,
-) -> Result<ExtensionPage> {
-    comparison.check_id(comparison_id)?;
-    let node = match parent {
-        None => 0,
-        Some(id) => {
-            let node = diff::node_number(id)?;
-            if !comparison.valid_node(node) {
-                return Err(ApiError::new("INVALID_NODE", "节点不存在或已过期"));
-            }
-            node
-        }
-    };
-    let index = match side {
-        SnapshotSide::Before => 0,
-        SnapshotSide::After => 1,
-    };
-    let allocated = matches!(metric, Metric::Allocated);
-    if node != 0 {
-        if let Some(entry) = comparison
-            .entry(node, index)
-            .filter(|e| e.kind == NodeKind::File)
-        {
-            if cursor.is_some() {
-                return Err(ApiError::new("INVALID_CURSOR", "文件范围没有后续分页"));
-            }
-            return Ok(ExtensionPage {
-                rows: vec![ExtensionItem {
-                    extension: comparison.extension(node).into(),
-                    size: entry.size.to_string(),
-                    allocated: entry.allocated.to_string(),
-                    files: 1,
-                }],
-                next_cursor: None,
-                total_extensions: 1,
-                total: value([entry.size, entry.allocated, 1]),
-                warnings: warnings(),
-            });
-        }
-    }
-    let stats = scope(comparison, index, node, allocated)?;
-    let start = if let Some(text) = cursor {
-        if text.len() > 32768 {
-            return Err(ApiError::new("INVALID_CURSOR", "分页游标过长"));
-        }
-        let c: Cursor = serde_json::from_str(text)
-            .map_err(|_| ApiError::new("INVALID_CURSOR", "无效分页游标"))?;
-        if c.comparison != comparison_id
-            || c.parent.as_deref() != parent
-            || c.side != side
-            || matches!(c.metric, Metric::Allocated) != allocated
-        {
-            return Err(ApiError::new("INVALID_CURSOR", "分页游标范围不匹配"));
-        }
-        let mut low = 0;
-        let mut high = stats.len();
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let stat = stats.get(comparison, index, mid);
-            match c
-                .weight
-                .cmp(&weight(stat, allocated))
-                .then_with(|| stat.extension.cmp(&c.extension))
-            {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => {
-                    low = mid;
-                    break;
-                }
-            }
-        }
-        if low == stats.len() || {
-            let stat = stats.get(comparison, index, low);
-            stat.extension != c.extension || weight(stat, allocated) != c.weight
-        } {
-            return Err(ApiError::new("INVALID_CURSOR", "分页游标排序键无效"));
-        }
-        low + 1
-    } else {
-        0
-    };
-    let end = (start + 200).min(stats.len());
-    let rows = (start..end)
-        .map(|i| item(stats.get(comparison, index, i)))
-        .collect();
-    let next_cursor = if end < stats.len() {
-        let stat = stats.get(comparison, index, end - 1);
-        Some(
-            serde_json::to_string(&Cursor {
-                comparison: comparison_id.into(),
-                parent: parent.map(str::to_owned),
-                side,
-                metric,
-                weight: weight(stat, allocated),
-                extension: stat.extension.clone(),
-            })
-            .map_err(|e| ApiError::new("SERIALIZATION_ERROR", e.to_string()))?,
-        )
-    } else {
-        None
-    };
-    Ok(ExtensionPage {
-        rows,
-        next_cursor,
-        total_extensions: stats.len() as u64,
-        total: value(stats.total),
-        warnings: warnings(),
-    })
 }

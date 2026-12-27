@@ -19,10 +19,9 @@ function compiler() {
   const where = spawnSync("where.exe", ["makensis.exe"], flags)
   if (where.status === 0) return where.stdout.trim().split(/\r?\n/)[0]
   const dirs = [process.env["ProgramFiles(x86)"], process.env.ProgramFiles, process.env.LOCALAPPDATA]
-  // A developer migrating from 0.1 may already have a standalone NSIS compiler in the tools cache.
-  if (process.env.LOCALAPPDATA) dirs.push(join(process.env.LOCALAPPDATA, "tauri"))
+  dirs.push(join(root, ".tools"))
   const found = dirs.filter(Boolean).map(d => join(d, "NSIS", "makensis.exe")).find(existsSync)
-  if (!found) throw new Error("请安装 NSIS 3 或设置 MAKENSIS 指向 makensis.exe。")
+  if (!found) throw new Error("请安装 NSIS 3、解压到 .tools/NSIS，或设置 MAKENSIS 指向 makensis.exe。")
   return found
 }
 
