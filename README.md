@@ -24,6 +24,6 @@ pnpm bundle:nsis
 pnpm test:installer
 ```
 
-EXE 位于 `src-tauri/target/release/`，安装包位于其 `bundle/nsis/` 子目录。
+EXE 位于 `src-tauri/target/release/`，安装包位于其 `bundle/nsis/` 子目录。推送与项目版本一致的 `vX.Y.Z` 标签后，GitHub Actions 会测试并发布 Windows x64 版本。详见[标签发布](docs/development.md#标签发布)。
 
 [使用说明](docs/usage.md) · [数据口径](docs/data-model.md) · [构建、测试与性能](docs/development.md) · [协作约定](AGENTS.md) · [MIT 许可](LICENSE)

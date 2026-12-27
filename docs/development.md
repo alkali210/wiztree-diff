@@ -62,6 +62,25 @@ pnpm test:installer
 2. 运行 `pnpm bundle:nsis` 生成 Release EXE 和安装包。将 EXE 单独复制到空目录，确认可打开空工作区，比较自备测试 CSV，退出后再启动应为空。
 3. 运行 `pnpm test:installer` 验证覆盖安装和卸载。发布时只取当前版本的两个 EXE。`target/` 下可能保留其他版本或测试工具，整个构建目录不应分发。
 
+## 标签发布
+
+[Windows release 工作流](../.github/workflows/release.yml) 只在首次推送 `vX.Y.Z` 格式的正式版标签时自动发布。普通分支推送、预发布标签（如 `v0.2.0-rc.1`）、移动或删除标签都不会发布。发布前请在有图形桌面的 Windows 机器上运行 `pnpm test:desktop`。
+
+1. 将 `package.json` 和 `src-tauri/Cargo.toml` 的版本设为同一个三段数字版本，例如 `0.2.0`。变更版本后运行 `cargo check --manifest-path src-tauri/Cargo.toml` 更新 `src-tauri/Cargo.lock`，提交版本文件、锁文件和待发布的代码。
+2. 确认工作流已推送到默认分支。可在 **Actions → Windows release → Run workflow** 选择待测分支试跑。手动运行只生成 `windows-x64-<运行尝试次数>` 构建产物，保留 7 天，即使选择标签也不会发布。
+3. 在通过验证的提交上创建并推送标签。以 0.2.0 为例，以下最后一条命令会触发正式发布。
+
+```sh
+git tag -a v0.2.0 -m "WizTree Diff 0.2.0"
+git push origin refs/tags/v0.2.0
+```
+
+构建和发布均在 `windows-2025` 上运行，只交付 Windows x64 版本。构建任务使用只读仓库权限，执行锁文件安装、`pnpm test`、`pnpm bundle:nsis` 和 `pnpm test:installer`。标签、应用版本、架构或测试检查失败都会阻止发布。
+
+只有发布任务获得 `contents: write` 权限。它会核对本次构建的 SHA-256 和远端标签指向的提交，再用内置的 `GITHUB_TOKEN` 创建带自动生成说明的 [GitHub Release](https://github.com/alkali210/wiztree-diff/releases)。无需配置个人访问令牌。
+
+每个 Release 附带独立程序 `wiztree-diff-0.2.0-windows-x64.exe`、安装包 `wiztree-diff-0.2.0-windows-x64-setup.exe` 和 `SHA256SUMS.txt`，文件名随版本变化。构建暂时失败时可在 Actions 中重跑。工作流不覆盖已有 Release，已发布版本的修正请使用新版本和新标签。
+
 ## 大文件对照
 
 2026-12-26 在同一台 Windows x64 电脑上使用同一对本地导出，比较旧版 `031a0b6` 和 WizTree Diff 0.2.0 切换原生入口时的 Release 构建（在加入浅色主题前测量）。下表取各三次独立启动的中位数。样本合计 6,878,304 条记录，路径并集 4,032,295 个节点。差异 / 大小、无限深度下有 3,506,568 个文件路径、1,000,711 个图块，绝对变化 275,232,485,520 字节，净增长 30,622,271,778 字节。
